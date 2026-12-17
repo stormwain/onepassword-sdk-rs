@@ -1,11 +1,37 @@
 //! Error types returned by the 1Password SDK.
 //!
 //! All variants emit fixed, redacted descriptions for both `Display` and `Debug`
-//! and never carry raw wire messages, runtime text, or parsed secret payloads.
+//! and never carry raw wire messages, runtime text, URL credentials/paths/queries,
+//! or parsed secret payloads.
+
+use std::fmt;
 
 use serde::Deserialize;
 
 use crate::core::http::TransportFailure;
+
+/// Sanitized origin (`scheme`, `host`, optional `port`) of a blocked HTTP target.
+///
+/// Never stores URL userinfo, path, query string, or fragment so presigned file
+/// download URLs or embedded credentials cannot appear in diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedOrigin {
+    /// URL scheme (for example `"https"` or `"http"`).
+    pub scheme: String,
+    /// Hostname or IP address, if present.
+    pub host: String,
+    /// Explicit or scheme-default port number, if known.
+    pub port: Option<u16>,
+}
+
+impl fmt::Display for RefusedOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.port {
+            Some(port) => write!(f, "{}://{}:{port}", self.scheme, self.host),
+            None => write!(f, "{}://{}", self.scheme, self.host),
+        }
+    }
+}
 
 /// Classified category for structured errors returned by the 1Password SDK core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +82,7 @@ pub enum RuntimeErrorKind {
 }
 
 /// Errors returned by 1Password SDK operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The 1Password desktop app session has expired.
     #[error("1Password desktop app session has expired")]
@@ -89,6 +115,15 @@ pub enum Error {
     /// Invalid client configuration provided by the caller.
     #[error("invalid client configuration: {0}")]
     InvalidConfig(&'static str),
+
+    /// An outbound HTTP request or redirect targeted a disallowed origin.
+    ///
+    /// Carries only scheme, host, and port; userinfo, path, query, and fragment are stripped.
+    #[error("1Password SDK blocked request to disallowed origin ({origin})")]
+    DisallowedOrigin {
+        /// Sanitized origin that violated the transport policy.
+        origin: RefusedOrigin,
+    },
 
     /// An error from the underlying WebAssembly runtime or transport boundary.
     #[error("1Password SDK runtime error ({kind:?})")]
@@ -143,7 +178,18 @@ pub(crate) fn classify_error(
     if last_http_status == 429 {
         return Error::RateLimitExceeded;
     }
-    if transport_failure.is_some() || (500..=599).contains(&last_http_status) {
+    if let Some(failure) = transport_failure {
+        return match failure {
+            TransportFailure::DisallowedOrigin(origin) => Error::DisallowedOrigin { origin },
+            TransportFailure::Policy
+            | TransportFailure::Timeout
+            | TransportFailure::Network
+            | TransportFailure::ResponseLimit => Error::Runtime {
+                kind: RuntimeErrorKind::Transport,
+            },
+        };
+    }
+    if (500..=599).contains(&last_http_status) {
         return Error::Runtime {
             kind: RuntimeErrorKind::Transport,
         };
@@ -283,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_promotes_http_429_and_transport_failures() {
+    fn classify_promotes_http_429_5xx_disallowed_origin_and_transport_failures() {
         let signin_429 = classify_error(
             &format!(r#"{{"name":"Auth","message":"{CANARY}"}}"#),
             429,
@@ -317,6 +363,28 @@ mod tests {
             }
         );
         assert_masked(&signin_503);
+
+        let disallowed = classify_error(
+            &format!("host trap: {CANARY}"),
+            0,
+            Some(TransportFailure::DisallowedOrigin(RefusedOrigin {
+                scheme: "https".to_owned(),
+                host: "evil.example".to_owned(),
+                port: Some(443),
+            })),
+        );
+        assert_eq!(
+            disallowed,
+            Error::DisallowedOrigin {
+                origin: RefusedOrigin {
+                    scheme: "https".to_owned(),
+                    host: "evil.example".to_owned(),
+                    port: Some(443),
+                }
+            }
+        );
+        assert!(disallowed.to_string().contains("https://evil.example:443"));
+        assert_masked(&disallowed);
 
         for failure in [
             TransportFailure::Policy,

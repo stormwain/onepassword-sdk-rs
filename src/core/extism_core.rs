@@ -94,9 +94,10 @@ impl ExtismCore {
         plugin
             .call::<&[u8], Vec<u8>>(function_name, payload)
             .map_err(|err| {
-                let (status, transport_err) = self.http_state.lock().map_or((0, None), |state| {
-                    (state.last_status, state.transport_error)
-                });
+                let (status, transport_err) =
+                    self.http_state.lock().map_or((0, None), |mut state| {
+                        (state.last_status, state.transport_error.take())
+                    });
                 classify_error(&err.to_string(), status, transport_err)
             })
     }

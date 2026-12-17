@@ -36,6 +36,6 @@ pub mod types;
 pub mod vaults;
 
 pub use client::{Client, ClientBuilder, DEFAULT_INTEGRATION_NAME, DEFAULT_INTEGRATION_VERSION};
-pub use errors::{CoreErrorKind, Error, Result, RuntimeErrorKind};
+pub use errors::{CoreErrorKind, Error, RefusedOrigin, Result, RuntimeErrorKind};
 pub use secrets::Secrets;
 pub use types::*;
