@@ -143,7 +143,7 @@ pub(crate) fn classify_error(
     if last_http_status == 429 {
         return Error::RateLimitExceeded;
     }
-    if transport_failure.is_some() {
+    if transport_failure.is_some() || (500..=599).contains(&last_http_status) {
         return Error::Runtime {
             kind: RuntimeErrorKind::Transport,
         };
@@ -304,6 +304,19 @@ mod tests {
             }
         );
         assert_masked(&signin_401);
+
+        let signin_503 = classify_error(
+            &format!(r#"{{"name":"Auth","message":"{CANARY}"}}"#),
+            503,
+            None,
+        );
+        assert_eq!(
+            signin_503,
+            Error::Runtime {
+                kind: RuntimeErrorKind::Transport,
+            }
+        );
+        assert_masked(&signin_503);
 
         for failure in [
             TransportFailure::Policy,
