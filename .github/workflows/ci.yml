@@ -23,7 +23,7 @@ jobs:
           components: rustfmt, clippy
       - name: Secret scan
         run: |
-          if grep -rnE 'ops_eyJ|-----BEGIN (OPENSSH|RSA|EC|PRIVATE) KEY-----' --exclude-dir=.git .; then
+          if grep -rnE '[o]ps_eyJ|[-]{5}BEGIN (OPENSSH|RSA|EC|PRIVATE) KEY[-]{5}' --exclude-dir=.git .; then
             echo "::error::Potential secret or private key material found in repository."
             exit 1
           fi
