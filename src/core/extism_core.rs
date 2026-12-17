@@ -1,16 +1,21 @@
 //! Shared Extism WebAssembly runtime hosting 1Password's `core.wasm`.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use extism::{Manifest, Plugin, Wasm};
+use extism::{DebugOptions, Manifest, Plugin, PluginBuilder, Wasm};
+use wasmtime::ProfilingStrategy;
 
 use super::imported::imported_functions;
 use super::{Core, CoreWrapper, MESSAGE_LIMIT};
 use crate::errors::{Error, Result, unmarshal_error};
 
 /// Embedded 1Password SDK WebAssembly core (`1Password/onepassword-sdk-go` v0.5.0),
-/// fetched and SHA-256-verified at build time by `build.rs`.
-const CORE_WASM: &[u8] = include_bytes!(env!("ONEPASSWORD_CORE_WASM_FILE"));
+/// copied into `OUT_DIR/core.wasm` after SHA-256 verification by `build.rs`.
+const CORE_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/core.wasm"));
+
+/// Upper bound on any single SDK call inside `core.wasm` (including outbound HTTP).
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const INIT_CLIENT_FN: &str = "init_client";
 const INVOKE_FN: &str = "invoke";
@@ -69,13 +74,25 @@ where
 }
 
 fn load_wasm() -> Result<Plugin> {
-    let manifest =
-        Manifest::new([Wasm::data(CORE_WASM)]).with_allowed_hosts(allowed_1p_hosts().into_iter());
-    Plugin::new(&manifest, imported_functions(), false).map_err(|err| {
-        Error::Runtime(format!(
-            "failed to initialize 1Password SDK WASM core: {err}"
-        ))
-    })
+    let manifest = Manifest::new([Wasm::data(CORE_WASM)])
+        .with_allowed_hosts(allowed_1p_hosts().into_iter())
+        .with_timeout(CALL_TIMEOUT);
+    PluginBuilder::new(manifest)
+        .with_wasi(false)
+        .with_functions(imported_functions())
+        .with_debug_options(DebugOptions {
+            profiling_strategy: ProfilingStrategy::None,
+            coredump: None,
+            memdump: None,
+            debug_info: false,
+        })
+        .with_cache_disabled()
+        .build()
+        .map_err(|err| {
+            Error::Runtime(format!(
+                "failed to initialize 1Password SDK WASM core: {err}"
+            ))
+        })
 }
 
 /// Extism-backed [`Core`] implementation shared across clients.

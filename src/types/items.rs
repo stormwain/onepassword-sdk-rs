@@ -190,20 +190,12 @@ pub struct ItemField {
 
 impl std::fmt::Debug for ItemField {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let value_display = match self.field_type {
-            ItemFieldType::Concealed
-            | ItemFieldType::Totp
-            | ItemFieldType::SshKey
-            | ItemFieldType::CreditCardNumber
-            | ItemFieldType::Unsupported => "[REDACTED]",
-            _ => self.value.as_str(),
-        };
         f.debug_struct("ItemField")
             .field("id", &self.id)
             .field("title", &self.title)
             .field("section_id", &self.section_id)
             .field("field_type", &self.field_type)
-            .field("value", &value_display)
+            .field("value", &"[REDACTED]")
             .field("details", &self.details)
             .finish()
     }

@@ -4,6 +4,7 @@ version = "0.5.0"
 edition = "2024"
 description = "Unofficial Rust port of the 1Password Go SDK (v0.5.0) backed by the official SDK WebAssembly core"
 license = "MIT"
+publish = false
 repository = "https://github.com/stormwain/onepassword-sdk-rs"
 keywords = ["1password", "secrets", "sdk", "security"]
 categories = ["api-bindings", "authentication"]
@@ -16,6 +17,7 @@ getrandom = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+wasmtime = { version = "50", default-features = false }
 
 [build-dependencies]
 sha2 = "0.10"

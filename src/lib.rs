@@ -23,8 +23,6 @@
 //! }
 //! ```
 
-#![forbid(unsafe_code)]
-
 mod client;
 mod core;
 pub mod environments;

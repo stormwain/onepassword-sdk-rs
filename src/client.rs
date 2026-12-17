@@ -39,12 +39,6 @@ impl Client {
         ClientBuilder::new()
     }
 
-    /// Creates a client authenticated with a 1Password Service Account token and
-    /// default integration metadata.
-    pub fn from_service_account_token(token: impl Into<String>) -> Result<Self> {
-        Self::builder().service_account_token(token).build()
-    }
-
     /// Accesses the Secrets API (`op://` resolution).
     pub fn secrets(&self) -> SecretsClient<'_> {
         SecretsClient::new(&self.inner)
@@ -295,6 +289,39 @@ mod tests {
         assert!(core.releases.lock().expect("lock").is_empty());
         drop(client_b);
         assert_eq!(*core.releases.lock().expect("lock"), vec![42]);
+    }
+
+    #[test]
+    fn malformed_response_error_never_leaks_decrypted_values() {
+        let mut item = sample_item_json();
+        item["fields"] = json!([{
+            "id": "otp",
+            "title": "otp",
+            "fieldType": "Totp",
+            "value": "otpauth://totp/example",
+            "details": {
+                "type": "Otp",
+                "content": "SENSITIVE_LEAK_MARKER_987"
+            }
+        }]);
+        let core = MockCore::with_response(item.to_string());
+        let client = mock_client(&core);
+
+        let err = client
+            .items()
+            .get("v1", "i1")
+            .expect_err("mis-shaped Otp details must fail deserialization");
+        assert!(matches!(err, Error::Serialization { .. }), "got {err:?}");
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+        assert!(
+            !display.contains("SENSITIVE_LEAK_MARKER_987"),
+            "display leaked value: {display}"
+        );
+        assert!(
+            !debug.contains("SENSITIVE_LEAK_MARKER_987"),
+            "debug leaked value: {debug}"
+        );
     }
 
     #[test]

@@ -1,20 +1,18 @@
 <p align="center">
-  <a href="https://1password.com">
-      <h1 align="center">1Password Rust SDK</h1>
-  </a>
+  <h1 align="center">Unofficial Rust port of the 1Password Go SDK</h1>
 </p>
 
 <p align="center">
-  <h4 align="center">Build integrations that programmatically interact with 1Password.</h4>
+  <h4 align="center">Build Rust integrations that programmatically interact with 1Password.</h4>
 </p>
 
 <p align="center">
-  <a href="https://developer.1password.com/docs/sdks/">Documentation</a> | <a href="./examples">Examples</a>
+  <a href="https://developer.1password.com/docs/sdks/">1Password SDK Documentation</a> | <a href="./examples">Examples</a>
 </p>
 
 ---
 
-*Unofficial Rust port of [`1Password/onepassword-sdk-go`](https://github.com/1Password/onepassword-sdk-go) (`v0.5.0`), backed by the official SDK WebAssembly core (`core.wasm`). `core.wasm` is not redistributed in this repository; `build.rs` downloads it directly from `1Password/onepassword-sdk-go` at the commit and SHA-256 pinned in [`UPSTREAM.toml`](./UPSTREAM.toml) (or reads `ONEPASSWORD_CORE_WASM_PATH` for offline builds). Licensed under [MIT](./LICENSE). Use of the 1Password APIs and services accessed through these tools is governed by the [1Password API Terms of Service](https://1password.com/legal/api-sdk-terms-of-service).*
+*Independent Rust port maintained by Stormwain, not an official 1Password product. Tracks [`1Password/onepassword-sdk-go`](https://github.com/1Password/onepassword-sdk-go) (`v0.5.0`) and runs the official SDK WebAssembly core (`core.wasm`) via Extism. `core.wasm` is not redistributed in this repository; `build.rs` downloads it directly from `1Password/onepassword-sdk-go` at the commit and SHA-256 pinned in [`UPSTREAM.toml`](./UPSTREAM.toml) (or reads `ONEPASSWORD_CORE_WASM_PATH` for offline builds). Licensed under [MIT](./LICENSE). Use of the 1Password APIs and services accessed through these tools is governed by the [1Password API Terms of Service](https://1password.com/legal/api-sdk-terms-of-service).*
 
 ## Get started
 
@@ -37,11 +35,11 @@
    $Env:OP_SERVICE_ACCOUNT_TOKEN = "<your-service-account-token>"
    ```
 
-3. Add the 1Password Rust SDK to your `Cargo.toml`:
+3. Add the crate to your `Cargo.toml` pinned to a commit:
 
    ```toml
    [dependencies]
-   onepassword-sdk = { git = "https://github.com/stormwain/onepassword-sdk-rs.git", tag = "v0.5.0" }
+   onepassword-sdk = { git = "https://github.com/stormwain/onepassword-sdk-rs.git", rev = "<commit-sha>" }
    ```
 
 4. Use the Rust SDK in your project:

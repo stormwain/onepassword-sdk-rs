@@ -17,14 +17,14 @@ pub(crate) const MESSAGE_LIMIT: usize = 50 * 1024 * 1024;
 /// SDK programming language identifier sent to `core.wasm`.
 pub(crate) const SDK_LANGUAGE: &str = "Rust";
 
-/// Upstream-aligned build version string (`1Password/onepassword-sdk-go` v0.5.0).
-pub(crate) const SDK_SEMVER_VERSION: &str = "0050001";
+/// Upstream-aligned build version string emitted from `UPSTREAM.toml` by `build.rs`.
+pub(crate) const SDK_SEMVER_VERSION: &str = env!("ONEPASSWORD_SDK_VERSION_BUILD");
 
 /// Request library identifier reported to `core.wasm`.
 pub(crate) const DEFAULT_REQUEST_LIBRARY: &str = "extism";
 
-/// Request library version reported to `core.wasm`.
-pub(crate) const DEFAULT_REQUEST_LIBRARY_VERSION: &str = "1.42";
+/// Request library version emitted from `Cargo.toml` by `build.rs`.
+pub(crate) const DEFAULT_REQUEST_LIBRARY_VERSION: &str = env!("ONEPASSWORD_EXTISM_VERSION");
 
 /// Low-level transport abstraction over the 1Password SDK core.
 pub(crate) trait Core: Send + Sync {

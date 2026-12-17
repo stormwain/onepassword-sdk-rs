@@ -44,8 +44,28 @@ pub enum Error {
     Runtime(String),
 
     /// Failed to serialize a request or deserialize a response.
-    #[error("JSON serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
+    ///
+    /// Keeps only category and source position so malformed JSON payloads
+    /// containing decrypted secrets are never quoted in error messages.
+    #[error("JSON serialization error ({category:?}) at line {line}, column {column}")]
+    Serialization {
+        /// Serde JSON error category.
+        category: serde_json::error::Category,
+        /// 1-based line number where the error occurred.
+        line: usize,
+        /// 1-based column number where the error occurred.
+        column: usize,
+    },
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(err: serde_json::Error) -> Self {
+        Self::Serialization {
+            category: err.classify(),
+            line: err.line(),
+            column: err.column(),
+        }
+    }
 }
 
 /// Convenience result alias for SDK operations.
@@ -118,5 +138,16 @@ mod tests {
     fn falls_back_to_runtime_error_for_plain_text() {
         let err = unmarshal_error("unexpected wasm trap");
         assert!(matches!(err, Error::Runtime(ref msg) if msg == "unexpected wasm trap"));
+    }
+
+    #[test]
+    fn serialization_error_never_quotes_input_values() {
+        let serde_err =
+            serde_json::from_str::<u64>(r#""SECRET_MARKER_XYZ""#).expect_err("type err");
+        let err = Error::from(serde_err);
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+        assert!(!display.contains("SECRET_MARKER_XYZ"), "{display}");
+        assert!(!debug.contains("SECRET_MARKER_XYZ"), "{debug}");
     }
 }

@@ -82,6 +82,9 @@ fn client_builder_rejects_empty_and_malformed_tokens() {
 #[test]
 fn secret_types_redact_values_in_debug() {
     for kind in [
+        ItemFieldType::Text,
+        ItemFieldType::Url,
+        ItemFieldType::Email,
         ItemFieldType::Concealed,
         ItemFieldType::Totp,
         ItemFieldType::SshKey,
@@ -273,4 +276,63 @@ fn wire_json_matches_upstream_go_sdk_contract() {
         serde_json::from_str(r#"{"type":"Otp","content":{"code":"123456","errorMessage":null}}"#)
             .expect("parse otp details");
     assert!(matches!(details, ItemFieldDetails::Otp(d) if d.code.as_deref() == Some("123456")));
+}
+
+#[test]
+fn extism_dumps_and_wasmtime_cache_stay_disabled_under_env_overrides() {
+    if std::env::var_os("ONEPASSWORD_SDK_HARDENING_CHILD").is_some() {
+        let _ = Secrets::validate_secret_reference("op://vault/item/field");
+        let _ = Secrets::validate_secret_reference("x");
+        let _ = Client::builder()
+            .service_account_token("ops_e30")
+            .integration_info("child-probe", "0.5.0")
+            .build();
+        return;
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::env::temp_dir().join(format!(
+        "onepassword-sdk-rs-hardening-{}-{nanos}",
+        std::process::id()
+    ));
+    let home = root.join("home");
+    let cache_home = home.join(".cache");
+    std::fs::create_dir_all(&cache_home).expect("create temp home");
+
+    let memdump = root.join("mem.bin");
+    let coredump = root.join("core.dump");
+    let cache_cfg = root.join("wasmtime-cache.toml");
+    std::fs::write(&cache_cfg, "[cache]\nenabled = true\n").expect("write cache cfg");
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let status = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("extism_dumps_and_wasmtime_cache_stay_disabled_under_env_overrides")
+        .env("ONEPASSWORD_SDK_HARDENING_CHILD", "1")
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache_home)
+        .env("EXTISM_MEMDUMP", &memdump)
+        .env("EXTISM_COREDUMP", &coredump)
+        .env("EXTISM_DEBUG", "1")
+        .env("EXTISM_CACHE_CONFIG", &cache_cfg)
+        .status()
+        .expect("spawn child test");
+    assert!(status.success(), "child test exited with {status}");
+
+    assert!(
+        !memdump.exists(),
+        "EXTISM_MEMDUMP must not write plugin memory to disk"
+    );
+    assert!(
+        !coredump.exists(),
+        "EXTISM_COREDUMP must not write plugin coredump to disk"
+    );
+    assert!(
+        !cache_home.join("wasmtime").exists(),
+        "wasmtime native-code cache must stay disabled"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }
