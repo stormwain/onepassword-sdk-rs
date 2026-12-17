@@ -281,12 +281,23 @@ fn wire_json_matches_upstream_go_sdk_contract() {
 #[test]
 fn extism_dumps_and_wasmtime_cache_stay_disabled_under_env_overrides() {
     if std::env::var_os("ONEPASSWORD_SDK_HARDENING_CHILD").is_some() {
-        let _ = Secrets::validate_secret_reference("op://vault/item/field");
-        let _ = Secrets::validate_secret_reference("x");
-        let _ = Client::builder()
+        Secrets::validate_secret_reference("op://vault/item/field")
+            .expect("child core.wasm must load and accept valid reference");
+        let err = Secrets::validate_secret_reference("x")
+            .expect_err("invalid reference must return Core error");
+        assert!(
+            matches!(err, Error::Core { .. }),
+            "expected Core error from loaded core.wasm, got {err:?}"
+        );
+        let err = Client::builder()
             .service_account_token("ops_e30")
             .integration_info("child-probe", "0.5.0")
-            .build();
+            .build()
+            .expect_err("malformed token must fail in core.wasm");
+        assert!(
+            matches!(err, Error::Core { .. }),
+            "expected Core error on malformed token, got {err:?}"
+        );
         return;
     }
 
@@ -304,7 +315,8 @@ fn extism_dumps_and_wasmtime_cache_stay_disabled_under_env_overrides() {
     let memdump = root.join("mem.bin");
     let coredump = root.join("core.dump");
     let cache_cfg = root.join("wasmtime-cache.toml");
-    std::fs::write(&cache_cfg, "[cache]\nenabled = true\n").expect("write cache cfg");
+    // Valid wasmtime 50 cache config so the child proves `with_cache_disabled()` overrides it.
+    std::fs::write(&cache_cfg, "[cache]\n").expect("write cache cfg");
 
     let exe = std::env::current_exe().expect("test binary path");
     let status = std::process::Command::new(exe)

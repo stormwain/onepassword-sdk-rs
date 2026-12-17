@@ -12,7 +12,7 @@
 
 ---
 
-*Independent Rust port maintained by Stormwain, not an official 1Password product. Tracks [`1Password/onepassword-sdk-go`](https://github.com/1Password/onepassword-sdk-go) (`v0.5.0`) and runs the official SDK WebAssembly core (`core.wasm`) via Extism. `core.wasm` is not redistributed in this repository; `build.rs` downloads it directly from `1Password/onepassword-sdk-go` at the commit and SHA-256 pinned in [`UPSTREAM.toml`](./UPSTREAM.toml) (or reads `ONEPASSWORD_CORE_WASM_PATH` for offline builds). Licensed under [MIT](./LICENSE). Use of the 1Password APIs and services accessed through these tools is governed by the [1Password API Terms of Service](https://1password.com/legal/api-sdk-terms-of-service).*
+*Unofficial port of the 1Password Go SDK; not affiliated with 1Password. Tracks [`1Password/onepassword-sdk-go`](https://github.com/1Password/onepassword-sdk-go) (`v0.5.0`) and runs the official SDK WebAssembly core (`core.wasm`) via Extism. `core.wasm` is not redistributed in this repository; `build.rs` downloads it directly from `1Password/onepassword-sdk-go` at the commit and SHA-256 pinned in [`UPSTREAM.toml`](./UPSTREAM.toml) (or reads `ONEPASSWORD_CORE_WASM_PATH` for offline builds). Licensed under [MIT](./LICENSE). Use of the 1Password APIs and services accessed through these tools is governed by the [1Password API Terms of Service](https://1password.com/legal/api-sdk-terms-of-service).*
 
 ## Get started
 
