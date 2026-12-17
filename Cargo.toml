@@ -1,0 +1,50 @@
+[package]
+name = "onepassword-sdk"
+version = "0.5.0"
+edition = "2024"
+description = "Unofficial Rust port of the 1Password Go SDK (v0.5.0) backed by the official SDK WebAssembly core"
+license = "MIT"
+repository = "https://github.com/stormwain/onepassword-sdk-rs"
+keywords = ["1password", "secrets", "sdk", "security"]
+categories = ["api-bindings", "authentication"]
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+extism = "1.42"
+getrandom = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[build-dependencies]
+sha2 = "0.10"
+ureq = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+cognitive_complexity = "warn"
+undocumented_unsafe_blocks = "warn"
+use_self = "warn"
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+struct_excessive_bools = "allow"

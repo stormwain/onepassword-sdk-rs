@@ -1,0 +1,5 @@
+upstream_repo = "https://github.com/1Password/onepassword-sdk-go"
+upstream_tag = "v0.5.0"
+upstream_commit = "1908ee1d1b4f9ccc30a44efde7f3f5ba1d3bb410"
+version_build = "0050001"
+core_wasm_sha256 = "63e47f361fd31c35fd702db07d957e8b43ab3efd9fd0d84b9b6afbc2c16cfc87"
