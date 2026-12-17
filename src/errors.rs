@@ -5,12 +5,34 @@
 
 use serde::Deserialize;
 
+use crate::core::http::TransportFailure;
+
 /// Classified category for structured errors returned by the 1Password SDK core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreErrorKind {
     /// Service account token could not be parsed.
     ServiceAccountTokenParsing,
-    /// Secret reference syntax is invalid.
+    /// Authentication or authorization failure reported by the SDK core.
+    Auth,
+    /// Item or vault API failure reported by the SDK core.
+    ItemApi,
+    /// Secret reference resolution failed.
+    ResolvingSecretReference,
+    /// Secret reference syntax could not be parsed.
+    ParsingSecretReference,
+    /// Password generation failed.
+    GeneratingPassword,
+    /// Private key parsing or formatting failed.
+    ParsingPrivateKey,
+    /// Client configuration was rejected by the SDK core.
+    InvalidConfiguration,
+    /// Customer-managed secret parsing failed.
+    CustomerManagedSecretParsing,
+    /// Workload keyset decryption failed.
+    WorkloadKeysetDecryption,
+    /// No client key exists for the requested identity.
+    NoClientKeyForIdentity,
+    /// Invalid secret reference URI.
     InvalidReference,
     /// Internal SDK core error.
     Internal,
@@ -106,15 +128,27 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Deserialize)]
 struct WireError {
     name: String,
-    #[serde(default)]
-    _message: String,
 }
 
-/// Parses an error string returned from the SDK core into a typed [`Error`].
+/// Classifies a failed core call from the wire error envelope, last HTTP status,
+/// and any host transport failure.
 ///
 /// External error text is classified into fixed variants and discarded so neither
 /// `Display` nor `Debug` can echo raw core or runtime strings.
-pub(crate) fn unmarshal_error(raw: &str) -> Error {
+pub(crate) fn classify_error(
+    raw: &str,
+    last_http_status: u16,
+    transport_failure: Option<TransportFailure>,
+) -> Error {
+    if last_http_status == 429 {
+        return Error::RateLimitExceeded;
+    }
+    if transport_failure.is_some() {
+        return Error::Runtime {
+            kind: RuntimeErrorKind::Transport,
+        };
+    }
+
     let trimmed = raw.trim();
     let parsed = serde_json::from_str::<WireError>(trimmed).ok().or_else(|| {
         let start = trimmed.find('{')?;
@@ -133,6 +167,36 @@ pub(crate) fn unmarshal_error(raw: &str) -> Error {
             "ServiceAccountTokenParsing" => Error::Core {
                 kind: CoreErrorKind::ServiceAccountTokenParsing,
             },
+            "Auth" => Error::Core {
+                kind: CoreErrorKind::Auth,
+            },
+            "ItemApi" => Error::Core {
+                kind: CoreErrorKind::ItemApi,
+            },
+            "ResolvingSecretReference" => Error::Core {
+                kind: CoreErrorKind::ResolvingSecretReference,
+            },
+            "ParsingSecretReference" => Error::Core {
+                kind: CoreErrorKind::ParsingSecretReference,
+            },
+            "GeneratingPassword" => Error::Core {
+                kind: CoreErrorKind::GeneratingPassword,
+            },
+            "ParsingPrivateKey" => Error::Core {
+                kind: CoreErrorKind::ParsingPrivateKey,
+            },
+            "InvalidConfiguration" => Error::Core {
+                kind: CoreErrorKind::InvalidConfiguration,
+            },
+            "CustomerManagedSecretParsing" => Error::Core {
+                kind: CoreErrorKind::CustomerManagedSecretParsing,
+            },
+            "WorkloadKeysetDecryption" => Error::Core {
+                kind: CoreErrorKind::WorkloadKeysetDecryption,
+            },
+            "NoClientKeyForIdentity" => Error::Core {
+                kind: CoreErrorKind::NoClientKeyForIdentity,
+            },
             "InvalidReference" => Error::Core {
                 kind: CoreErrorKind::InvalidReference,
             },
@@ -147,6 +211,12 @@ pub(crate) fn unmarshal_error(raw: &str) -> Error {
             kind: RuntimeErrorKind::Other,
         },
     }
+}
+
+/// Parses an error string returned from the SDK core without transport context.
+#[cfg(test)]
+pub(crate) fn unmarshal_error(raw: &str) -> Error {
+    classify_error(raw, 0, None)
 }
 
 #[cfg(test)]
@@ -179,6 +249,77 @@ mod tests {
         ));
         assert_eq!(desktop, Error::DesktopSessionExpired);
         assert_masked(&desktop);
+    }
+
+    #[test]
+    fn distinguishes_core_error_categories_and_masks_messages() {
+        let auth_err = unmarshal_error(&format!(r#"{{"name":"Auth","message":"{CANARY}"}}"#));
+        let item_err = unmarshal_error(&format!(r#"{{"name":"ItemApi","message":"{CANARY}"}}"#));
+        let ref_err = unmarshal_error(&format!(
+            r#"{{"name":"ResolvingSecretReference","message":"{CANARY}"}}"#
+        ));
+        assert_eq!(
+            auth_err,
+            Error::Core {
+                kind: CoreErrorKind::Auth,
+            }
+        );
+        assert_eq!(
+            item_err,
+            Error::Core {
+                kind: CoreErrorKind::ItemApi,
+            }
+        );
+        assert_eq!(
+            ref_err,
+            Error::Core {
+                kind: CoreErrorKind::ResolvingSecretReference,
+            }
+        );
+        assert_ne!(auth_err, item_err);
+        assert_masked(&auth_err);
+        assert_masked(&item_err);
+        assert_masked(&ref_err);
+    }
+
+    #[test]
+    fn classify_promotes_http_429_and_transport_failures() {
+        let signin_429 = classify_error(
+            &format!(r#"{{"name":"Auth","message":"{CANARY}"}}"#),
+            429,
+            None,
+        );
+        assert_eq!(signin_429, Error::RateLimitExceeded);
+        assert_masked(&signin_429);
+
+        let signin_401 = classify_error(
+            &format!(r#"{{"name":"Auth","message":"{CANARY}"}}"#),
+            401,
+            None,
+        );
+        assert_eq!(
+            signin_401,
+            Error::Core {
+                kind: CoreErrorKind::Auth,
+            }
+        );
+        assert_masked(&signin_401);
+
+        for failure in [
+            TransportFailure::Policy,
+            TransportFailure::Timeout,
+            TransportFailure::Network,
+            TransportFailure::ResponseLimit,
+        ] {
+            let err = classify_error(&format!("host trap: {CANARY}"), 0, Some(failure));
+            assert_eq!(
+                err,
+                Error::Runtime {
+                    kind: RuntimeErrorKind::Transport,
+                }
+            );
+            assert_masked(&err);
+        }
     }
 
     #[test]

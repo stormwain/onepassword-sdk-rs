@@ -1,7 +1,7 @@
 //! Internal bridge between the public Rust SDK API and `core.wasm`.
 
 pub(crate) mod extism_core;
-mod http;
+pub(crate) mod http;
 mod imported;
 
 use std::fmt;
@@ -22,10 +22,10 @@ pub(crate) const SDK_LANGUAGE: &str = "Rust";
 pub(crate) const SDK_SEMVER_VERSION: &str = env!("ONEPASSWORD_SDK_VERSION_BUILD");
 
 /// Request library identifier reported to `core.wasm`.
-pub(crate) const DEFAULT_REQUEST_LIBRARY: &str = "extism";
+pub(crate) const DEFAULT_REQUEST_LIBRARY: &str = "ureq";
 
 /// Request library version emitted from `Cargo.toml` by `build.rs`.
-pub(crate) const DEFAULT_REQUEST_LIBRARY_VERSION: &str = env!("ONEPASSWORD_EXTISM_VERSION");
+pub(crate) const DEFAULT_REQUEST_LIBRARY_VERSION: &str = env!("ONEPASSWORD_UREQ_VERSION");
 
 /// Low-level transport abstraction over the 1Password SDK core.
 pub(crate) trait Core: Send + Sync {

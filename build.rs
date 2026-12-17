@@ -26,13 +26,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-env-changed=ONEPASSWORD_CORE_WASM_PATH");
 
     let upstream = UpstreamSpec::load(Path::new("UPSTREAM.toml"))?;
-    let extism_version = read_extism_version(Path::new("Cargo.toml"))?;
+    let ureq_version = read_dep_version(Path::new("Cargo.toml"), "ureq")?;
 
     println!(
         "cargo:rustc-env=ONEPASSWORD_SDK_VERSION_BUILD={}",
         upstream.version_build
     );
-    println!("cargo:rustc-env=ONEPASSWORD_EXTISM_VERSION={extism_version}");
+    println!("cargo:rustc-env=ONEPASSWORD_UREQ_VERSION={ureq_version}");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR not set by cargo")?);
     let out_wasm = out_dir.join("core.wasm");
@@ -169,13 +169,13 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Box<dyn Error>> 
     Ok(bytes)
 }
 
-fn read_extism_version(cargo_toml: &Path) -> Result<String, Box<dyn Error>> {
+fn read_dep_version(cargo_toml: &Path, dep: &str) -> Result<String, Box<dyn Error>> {
     let text = fs::read_to_string(cargo_toml)
         .map_err(|err| format!("failed to read {}: {err}", cargo_toml.display()))?;
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some((key, raw_val)) = trimmed.split_once('=')
-            && key.trim() == "extism"
+            && key.trim() == dep
         {
             let rhs = raw_val.trim();
             if let Some(quoted) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
@@ -197,7 +197,7 @@ fn read_extism_version(cargo_toml: &Path) -> Result<String, Box<dyn Error>> {
             }
         }
     }
-    Err("Cargo.toml must declare an extism dependency version".into())
+    Err(format!("Cargo.toml must declare a {dep} dependency version").into())
 }
 
 fn write_atomic_exclusive(

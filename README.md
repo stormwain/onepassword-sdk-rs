@@ -12,7 +12,7 @@
 
 ---
 
-*Unofficial port of the 1Password Go SDK; not affiliated with 1Password. Tracks [`1Password/onepassword-sdk-go`](https://github.com/1Password/onepassword-sdk-go) (`v0.5.0`) and runs the official SDK WebAssembly core (`core.wasm`) via Extism. `core.wasm` is not redistributed in this repository; `build.rs` downloads it directly from `1Password/onepassword-sdk-go` at the commit and SHA-256 pinned in [`UPSTREAM.toml`](./UPSTREAM.toml) (or reads `ONEPASSWORD_CORE_WASM_PATH` for offline builds). Licensed under [MIT](./LICENSE). Use of the 1Password APIs and services accessed through these tools is governed by the [1Password API Terms of Service](https://1password.com/legal/api-sdk-terms-of-service).*
+*Unofficial port of the 1Password Go SDK; not affiliated with 1Password. Tracks [`1Password/onepassword-sdk-go`](https://github.com/1Password/onepassword-sdk-go) (`v0.5.0`) and runs the official SDK WebAssembly core (`core.wasm`) via Extism. `core.wasm` is not redistributed in this repository; `build.rs` downloads it directly from `1Password/onepassword-sdk-go` at the commit and SHA-256 pinned in [`UPSTREAM.toml`](./UPSTREAM.toml) (or reads `ONEPASSWORD_CORE_WASM_PATH` for offline builds). Outbound HTTP uses HTTPS to `*.1password.{com,ca,eu}` on port 443 only, ignores environment proxy variables, refuses cross-origin redirects, and enforces a 60-second timeout per call. Licensed under [MIT](./LICENSE). Use of the 1Password APIs and services accessed through these tools is governed by the [1Password API Terms of Service](https://1password.com/legal/api-sdk-terms-of-service).*
 
 ## Get started
 

@@ -6,10 +6,11 @@ use std::time::Duration;
 use extism::{DebugOptions, Manifest, Plugin, PluginBuilder, Wasm};
 use wasmtime::ProfilingStrategy;
 
-use super::http::http_functions;
+use super::Core;
+use super::CoreWrapper;
+use super::http::{HttpState, http_functions};
 use super::imported::imported_functions;
-use super::{Core, CoreWrapper, MESSAGE_LIMIT};
-use crate::errors::{Error, Result, RuntimeErrorKind, unmarshal_error};
+use crate::errors::{Error, Result, RuntimeErrorKind, classify_error};
 
 /// Embedded 1Password SDK WebAssembly core (`1Password/onepassword-sdk-go` v0.5.0),
 /// copied into `OUT_DIR/core.wasm` after SHA-256 verification by `build.rs`.
@@ -24,27 +25,16 @@ const RELEASE_CLIENT_FN: &str = "release_client";
 
 static SHARED_CORE: Mutex<Option<Arc<ExtismCore>>> = Mutex::new(None);
 
-/// Returns approved production 1Password hosts permitted for outbound HTTPS calls.
-///
-/// The custom HTTP transport in `core::http` enforces strict HTTPS and production
-/// domain validation on every request and every redirect hop; this manifest allowlist
-/// mirrors the same production-only domains as defense in depth.
-pub(crate) fn allowed_1p_hosts() -> Vec<String> {
-    ["*.1password.com", "*.1password.ca", "*.1password.eu"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
 /// Initializes or returns the process-wide shared `ExtismCore`.
 ///
 /// Concurrent cold starts serialize on `SHARED_CORE` so only one WebAssembly
 /// module is loaded into memory. Failed initializations are not cached.
 pub(crate) fn get_extism_core() -> Result<CoreWrapper> {
     get_extism_core_with(&SHARED_CORE, || {
-        let plugin = load_wasm()?;
+        let (plugin, http_state) = load_wasm()?;
         Ok(Arc::new(ExtismCore {
             plugin: Mutex::new(plugin),
+            http_state,
         }))
     })
 }
@@ -65,13 +55,12 @@ where
     Ok(CoreWrapper::new(created as Arc<dyn Core>))
 }
 
-fn load_wasm() -> Result<Plugin> {
-    let manifest = Manifest::new([Wasm::data(CORE_WASM)])
-        .with_allowed_hosts(allowed_1p_hosts().into_iter())
-        .with_timeout(CALL_TIMEOUT);
+fn load_wasm() -> Result<(Plugin, Arc<Mutex<HttpState>>)> {
+    let http_state = Arc::new(Mutex::new(HttpState::default()));
+    let manifest = Manifest::new([Wasm::data(CORE_WASM)]).with_timeout(CALL_TIMEOUT);
     let mut functions = imported_functions();
-    functions.extend(http_functions());
-    PluginBuilder::new(manifest)
+    functions.extend(http_functions(Arc::clone(&http_state)));
+    let plugin = PluginBuilder::new(manifest)
         .with_wasi(false)
         .with_functions(functions)
         .with_debug_options(DebugOptions {
@@ -84,12 +73,14 @@ fn load_wasm() -> Result<Plugin> {
         .build()
         .map_err(|_| Error::Runtime {
             kind: RuntimeErrorKind::PluginInit,
-        })
+        })?;
+    Ok((plugin, http_state))
 }
 
 /// Extism-backed [`Core`] implementation shared across clients.
 pub(crate) struct ExtismCore {
     plugin: Mutex<Plugin>,
+    http_state: Arc<Mutex<HttpState>>,
 }
 
 impl ExtismCore {
@@ -97,30 +88,26 @@ impl ExtismCore {
         let mut plugin = self.plugin.lock().map_err(|_| Error::Runtime {
             kind: RuntimeErrorKind::LockPoisoned,
         })?;
+        if let Ok(mut state) = self.http_state.lock() {
+            state.reset();
+        }
         plugin
             .call::<&[u8], Vec<u8>>(function_name, payload)
-            .map_err(|err| unmarshal_error(&err.to_string()))
+            .map_err(|err| {
+                let (status, transport_err) = self.http_state.lock().map_or((0, None), |state| {
+                    (state.last_status, state.transport_error)
+                });
+                classify_error(&err.to_string(), status, transport_err)
+            })
     }
 }
 
 impl Core for ExtismCore {
     fn init_client(&self, config: &[u8]) -> Result<Vec<u8>> {
-        if config.len() > MESSAGE_LIMIT {
-            return Err(Error::MessageTooLarge {
-                size: config.len(),
-                limit: MESSAGE_LIMIT,
-            });
-        }
         self.call(INIT_CLIENT_FN, config)
     }
 
     fn invoke(&self, invoke_config: &[u8]) -> Result<Vec<u8>> {
-        if invoke_config.len() > MESSAGE_LIMIT {
-            return Err(Error::MessageTooLarge {
-                size: invoke_config.len(),
-                limit: MESSAGE_LIMIT,
-            });
-        }
         self.call(INVOKE_FN, invoke_config)
     }
 
@@ -152,7 +139,7 @@ mod tests {
 
     #[test]
     fn loads_wasm_with_expected_exports() {
-        let plugin = load_wasm().expect("core.wasm loads cleanly");
+        let (plugin, _) = load_wasm().expect("core.wasm loads cleanly");
         assert!(plugin.function_exists(INIT_CLIENT_FN));
         assert!(plugin.function_exists(INVOKE_FN));
         assert!(plugin.function_exists(RELEASE_CLIENT_FN));
