@@ -44,7 +44,7 @@ impl std::fmt::Debug for ResolvedReference {
 }
 
 /// Per-reference error returned by bulk secret resolution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "message")]
 pub enum ResolveReferenceError {
     /// Error parsing the secret reference URI.
@@ -97,12 +97,52 @@ pub enum ResolveReferenceError {
     Other,
 }
 
+impl std::fmt::Debug for ResolveReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parsing(_) => f.debug_tuple("Parsing").field(&"[REDACTED]").finish(),
+            Self::FieldNotFound => f.write_str("FieldNotFound"),
+            Self::VaultNotFound => f.write_str("VaultNotFound"),
+            Self::TooManyVaults => f.write_str("TooManyVaults"),
+            Self::ItemNotFound => f.write_str("ItemNotFound"),
+            Self::TooManyItems => f.write_str("TooManyItems"),
+            Self::TooManyMatchingFields => f.write_str("TooManyMatchingFields"),
+            Self::NoMatchingSections => f.write_str("NoMatchingSections"),
+            Self::IncompatibleTotpQueryParameterField => {
+                f.write_str("IncompatibleTotpQueryParameterField")
+            }
+            Self::UnableToGenerateTotpCode(_) => f
+                .debug_tuple("UnableToGenerateTotpCode")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::SshKeyMetadataNotFound => f.write_str("SshKeyMetadataNotFound"),
+            Self::UnsupportedFileFormat => f.write_str("UnsupportedFileFormat"),
+            Self::IncompatibleSshKeyQueryParameterField => {
+                f.write_str("IncompatibleSshKeyQueryParameterField")
+            }
+            Self::UnableToParsePrivateKey => f.write_str("UnableToParsePrivateKey"),
+            Self::UnableToFormatPrivateKeyToOpenSsh => {
+                f.write_str("UnableToFormatPrivateKeyToOpenSsh")
+            }
+            Self::Other => f.write_str("Other"),
+        }
+    }
+}
+
 /// Result of resolving multiple secret references in one call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveAllResponse {
     /// Individual results keyed by secret reference URI.
     pub individual_responses: HashMap<String, Response<ResolvedReference, ResolveReferenceError>>,
+}
+
+impl std::fmt::Debug for ResolveAllResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolveAllResponse")
+            .field("count", &self.individual_responses.len())
+            .finish()
+    }
 }
 
 /// Recipe describing how to generate a password.

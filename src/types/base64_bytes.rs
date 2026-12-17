@@ -30,9 +30,13 @@ where
 
 pub(crate) fn decode_json_bytes(raw: &str) -> crate::errors::Result<Vec<u8>> {
     match serde_json::from_str::<BytesWire>(raw)? {
-        BytesWire::Base64(encoded) => STANDARD.decode(encoded).map_err(|err| {
-            crate::errors::Error::Runtime(format!("failed to decode base64 bytes from core: {err}"))
-        }),
+        BytesWire::Base64(encoded) => {
+            STANDARD
+                .decode(encoded)
+                .map_err(|_| crate::errors::Error::Runtime {
+                    kind: crate::errors::RuntimeErrorKind::InvalidResponse,
+                })
+        }
         BytesWire::Seq(bytes) => Ok(bytes),
     }
 }

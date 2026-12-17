@@ -1,6 +1,7 @@
 //! Internal bridge between the public Rust SDK API and `core.wasm`.
 
 pub(crate) mod extism_core;
+mod http;
 mod imported;
 
 use std::fmt;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::errors::{Error, Result};
+use crate::errors::{Error, Result, RuntimeErrorKind};
 
 /// Maximum serialized FFI message size permitted by the WebAssembly boundary (50 MiB).
 pub(crate) const MESSAGE_LIMIT: usize = 50 * 1024 * 1024;
@@ -46,6 +47,12 @@ impl CoreWrapper {
 
     pub(crate) fn init_client(&self, config: &ClientConfig) -> Result<u64> {
         let encoded = serde_json::to_vec(config)?;
+        if encoded.len() > MESSAGE_LIMIT {
+            return Err(Error::MessageTooLarge {
+                size: encoded.len(),
+                limit: MESSAGE_LIMIT,
+            });
+        }
         let res = self.inner.init_client(&encoded)?;
         Ok(serde_json::from_slice(&res)?)
     }
@@ -59,8 +66,9 @@ impl CoreWrapper {
             });
         }
         let res = self.inner.invoke(&encoded)?;
-        String::from_utf8(res)
-            .map_err(|err| Error::Runtime(format!("SDK core returned non-UTF-8 response: {err}")))
+        String::from_utf8(res).map_err(|_| Error::Runtime {
+            kind: RuntimeErrorKind::InvalidResponse,
+        })
     }
 
     pub(crate) fn release_client(&self, client_id: u64) {
@@ -155,10 +163,19 @@ pub(crate) struct Invocation {
 }
 
 /// Method name and JSON parameter map for an invocation.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub(crate) struct Parameters {
     pub(crate) name: String,
     pub(crate) parameters: Map<String, Value>,
+}
+
+impl fmt::Debug for Parameters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Parameters")
+            .field("name", &self.name)
+            .field("param_count", &self.parameters.len())
+            .finish()
+    }
 }
 
 /// Shared handle to an initialized client inside `core.wasm`.

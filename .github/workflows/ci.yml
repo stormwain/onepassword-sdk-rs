@@ -17,15 +17,47 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
       - name: Secret scan
         run: |
-          if grep -rnE 'ops_ey[J]|[-]{5}BEGIN ([A-Z]+ )?PRIVATE KEY[-]{5}' --exclude-dir=.git .; then
-            echo "::error::Potential secret or private key material found in repository."
+          set -euo pipefail
+          PATTERN='ops_ey[J]|[-]{5}BEGIN ([A-Z]+ )?PRIVATE KEY[-]{5}'
+          # Verify scan mode prints filenames only and never echoes matching lines.
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          git -C "$TMPDIR" init -q
+          printf 'ops_ey''J_INERT_SCAN_CANARY_991\n' > "$TMPDIR/canary.txt"
+          git -C "$TMPDIR" add canary.txt
+          set +e
+          CANARY_OUT="$(git -C "$TMPDIR" grep -lE "$PATTERN")"
+          CANARY_STATUS=$?
+          set -e
+          if [ "$CANARY_STATUS" -ne 0 ] || [ "$CANARY_OUT" != "canary.txt" ]; then
+            echo "::error::Secret scan self-check failed (status=$CANARY_STATUS)."
+            exit 2
+          fi
+          case "$CANARY_OUT" in
+            *INERT_SCAN_CANARY*)
+              echo "::error::Secret scan output leaked matched content."
+              exit 2
+              ;;
+          esac
+
+          # Scan tracked files only, printing filenames only.
+          set +e
+          HITS="$(git grep -lE "$PATTERN")"
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -eq 0 ]; then
+            echo "::error::Potential secret or private key material found in tracked files:"
+            printf '%s\n' "$HITS"
             exit 1
+          elif [ "$STATUS" -ne 1 ]; then
+            echo "::error::Secret scan failed with git grep exit status $STATUS."
+            exit 2
           fi
       - name: Format
         run: cargo fmt --all -- --check

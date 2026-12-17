@@ -124,7 +124,10 @@ impl std::fmt::Debug for OtpFieldDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OtpFieldDetails")
             .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
-            .field("error_message", &self.error_message)
+            .field(
+                "error_message",
+                &self.error_message.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -142,7 +145,7 @@ pub struct SshKeyAttributes {
 }
 
 /// Structured address components for an address field.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressFieldDetails {
     /// Street address.
     pub street: String,
@@ -154,6 +157,18 @@ pub struct AddressFieldDetails {
     pub zip: String,
     /// State or province.
     pub state: String,
+}
+
+impl std::fmt::Debug for AddressFieldDetails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddressFieldDetails")
+            .field("street", &"[REDACTED]")
+            .field("city", &"[REDACTED]")
+            .field("country", &"[REDACTED]")
+            .field("zip", &"[REDACTED]")
+            .field("state", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Field-type-specific metadata attached to an [`ItemField`].
@@ -196,7 +211,7 @@ impl std::fmt::Debug for ItemField {
             .field("section_id", &self.section_id)
             .field("field_type", &self.field_type)
             .field("value", &"[REDACTED]")
-            .field("details", &self.details)
+            .field("details", &self.details.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -222,7 +237,7 @@ pub enum AutofillBehavior {
 }
 
 /// A website entry associated with a Login or Password item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Website {
     /// The website URL.
@@ -231,6 +246,16 @@ pub struct Website {
     pub label: String,
     /// Autofill matching behavior.
     pub autofill_behavior: AutofillBehavior,
+}
+
+impl std::fmt::Debug for Website {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Website")
+            .field("url", &"[REDACTED]")
+            .field("label", &self.label)
+            .field("autofill_behavior", &self.autofill_behavior)
+            .finish()
+    }
 }
 
 /// Metadata describing a file stored on an item or document.
@@ -575,7 +600,7 @@ pub struct ItemShareParams {
 }
 
 /// Per-item failure reason for batch create/update/delete operations.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "message", rename_all = "camelCase")]
 pub enum ItemUpdateFailureReason {
     /// Validation error on user input.
@@ -594,6 +619,23 @@ pub enum ItemUpdateFailureReason {
     Internal(String),
 }
 
+impl std::fmt::Debug for ItemUpdateFailureReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ItemValidationError(_) => f
+                .debug_tuple("ItemValidationError")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::ItemStatusPermissionError => f.write_str("ItemStatusPermissionError"),
+            Self::ItemStatusIncorrectItemVersion => f.write_str("ItemStatusIncorrectItemVersion"),
+            Self::ItemStatusFileNotFound => f.write_str("ItemStatusFileNotFound"),
+            Self::ItemStatusTooBig => f.write_str("ItemStatusTooBig"),
+            Self::ItemNotFound => f.write_str("ItemNotFound"),
+            Self::Internal(_) => f.debug_tuple("Internal").field(&"[REDACTED]").finish(),
+        }
+    }
+}
+
 /// Result of deleting items in batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -603,13 +645,22 @@ pub struct ItemsDeleteAllResponse {
 }
 
 /// Per-item error returned by batch item retrieval.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "message", rename_all = "camelCase")]
 pub enum ItemsGetAllError {
     /// The item was not found.
     ItemNotFound,
     /// An internal error occurred.
     Internal(String),
+}
+
+impl std::fmt::Debug for ItemsGetAllError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ItemNotFound => f.write_str("ItemNotFound"),
+            Self::Internal(_) => f.debug_tuple("Internal").field(&"[REDACTED]").finish(),
+        }
+    }
 }
 
 /// Result of retrieving items in batch.

@@ -1,29 +1,58 @@
 //! Error types returned by the 1Password SDK.
+//!
+//! All variants emit fixed, redacted descriptions for both `Display` and `Debug`
+//! and never carry raw wire messages, runtime text, or parsed secret payloads.
 
 use serde::Deserialize;
 
+/// Classified category for structured errors returned by the 1Password SDK core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreErrorKind {
+    /// Service account token could not be parsed.
+    ServiceAccountTokenParsing,
+    /// Secret reference syntax is invalid.
+    InvalidReference,
+    /// Internal SDK core error.
+    Internal,
+    /// Any other structured core error.
+    Other,
+}
+
+/// Classified category for host or WebAssembly runtime failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeErrorKind {
+    /// Failed to load or instantiate the embedded WebAssembly core.
+    PluginInit,
+    /// The shared plugin lock was poisoned.
+    LockPoisoned,
+    /// An outbound HTTP request failed or was rejected by transport policy.
+    Transport,
+    /// The SDK core returned a non-UTF-8 or otherwise invalid host response.
+    InvalidResponse,
+    /// Another unclassified runtime failure occurred.
+    Other,
+}
+
 /// Errors returned by 1Password SDK operations.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The 1Password desktop app session has expired.
-    #[error("{0}")]
-    DesktopSessionExpired(String),
+    #[error("1Password desktop app session has expired")]
+    DesktopSessionExpired,
 
     /// The 1Password service account or account rate limit was exceeded.
-    #[error("{0}")]
-    RateLimitExceeded(String),
+    #[error("1Password rate limit exceeded")]
+    RateLimitExceeded,
 
     /// Authentication has expired and must be refreshed.
-    #[error("{0}")]
-    AuthExpired(String),
+    #[error("1Password authentication has expired")]
+    AuthExpired,
 
     /// A structured error returned by the 1Password SDK core.
-    #[error("{message}")]
+    #[error("1Password SDK core error ({kind:?})")]
     Core {
-        /// The error category name reported by the SDK core.
-        name: String,
-        /// The human-readable error message reported by the SDK core.
-        message: String,
+        /// Classified error category reported by the SDK core.
+        kind: CoreErrorKind,
     },
 
     /// The serialized invocation payload exceeded the FFI message limit.
@@ -37,11 +66,14 @@ pub enum Error {
 
     /// Invalid client configuration provided by the caller.
     #[error("invalid client configuration: {0}")]
-    InvalidConfig(String),
+    InvalidConfig(&'static str),
 
-    /// An error from the underlying WebAssembly runtime.
-    #[error("{0}")]
-    Runtime(String),
+    /// An error from the underlying WebAssembly runtime or transport boundary.
+    #[error("1Password SDK runtime error ({kind:?})")]
+    Runtime {
+        /// Classified runtime failure category.
+        kind: RuntimeErrorKind,
+    },
 
     /// Failed to serialize a request or deserialize a response.
     ///
@@ -71,16 +103,17 @@ impl From<serde_json::Error> for Error {
 /// Convenience result alias for SDK operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct WireError {
     name: String,
-    message: String,
+    #[serde(default)]
+    _message: String,
 }
 
 /// Parses an error string returned from the SDK core into a typed [`Error`].
 ///
-/// Extism may include surrounding context around the plugin's JSON error string,
-/// so this checks both the full string and the outermost JSON object if present.
+/// External error text is classified into fixed variants and discarded so neither
+/// `Display` nor `Debug` can echo raw core or runtime strings.
 pub(crate) fn unmarshal_error(raw: &str) -> Error {
     let trimmed = raw.trim();
     let parsed = serde_json::from_str::<WireError>(trimmed).ok().or_else(|| {
@@ -94,15 +127,25 @@ pub(crate) fn unmarshal_error(raw: &str) -> Error {
 
     match parsed {
         Some(wire) => match wire.name.as_str() {
-            "DesktopSessionExpired" => Error::DesktopSessionExpired(wire.message),
-            "RateLimitExceeded" => Error::RateLimitExceeded(wire.message),
-            "AuthExpired" => Error::AuthExpired(wire.message),
+            "DesktopSessionExpired" => Error::DesktopSessionExpired,
+            "RateLimitExceeded" => Error::RateLimitExceeded,
+            "AuthExpired" => Error::AuthExpired,
+            "ServiceAccountTokenParsing" => Error::Core {
+                kind: CoreErrorKind::ServiceAccountTokenParsing,
+            },
+            "InvalidReference" => Error::Core {
+                kind: CoreErrorKind::InvalidReference,
+            },
+            "Internal" => Error::Core {
+                kind: CoreErrorKind::Internal,
+            },
             _ => Error::Core {
-                name: wire.name,
-                message: wire.message,
+                kind: CoreErrorKind::Other,
             },
         },
-        None => Error::Runtime(trimmed.to_owned()),
+        None => Error::Runtime {
+            kind: RuntimeErrorKind::Other,
+        },
     }
 }
 
@@ -110,44 +153,75 @@ pub(crate) fn unmarshal_error(raw: &str) -> Error {
 mod tests {
     use super::*;
 
-    #[test]
-    fn unmarshals_known_wire_errors() {
-        let err = unmarshal_error(r#"{"name":"RateLimitExceeded","message":"too many requests"}"#);
-        assert!(matches!(err, Error::RateLimitExceeded(ref msg) if msg == "too many requests"));
+    const CANARY: &str = "SECRET_CANARY_98412";
 
-        let err = unmarshal_error(r#"{"name":"AuthExpired","message":"token expired"}"#);
-        assert!(matches!(err, Error::AuthExpired(ref msg) if msg == "token expired"));
-
-        let err =
-            unmarshal_error(r#"{"name":"DesktopSessionExpired","message":"session expired"}"#);
-        assert!(matches!(err, Error::DesktopSessionExpired(ref msg) if msg == "session expired"));
+    fn assert_masked(err: &Error) {
+        let display = format!("{err}");
+        let debug = format!("{err:?} {err:#?}");
+        assert!(!display.contains(CANARY), "Display leaked: {display}");
+        assert!(!debug.contains(CANARY), "Debug leaked: {debug}");
     }
 
     #[test]
-    fn unmarshals_generic_core_error_with_prefix() {
-        let raw = r#"Plugin error: {"name":"Internal","message":"invalid client id"}"#;
-        let err = unmarshal_error(raw);
-        assert!(matches!(
-            err,
-            Error::Core { ref name, ref message }
-                if name == "Internal" && message == "invalid client id"
+    fn unmarshals_known_wire_errors_without_echoing_messages() {
+        let rate = unmarshal_error(&format!(
+            r#"{{"name":"RateLimitExceeded","message":"{CANARY}"}}"#
         ));
+        assert_eq!(rate, Error::RateLimitExceeded);
+        assert_masked(&rate);
+
+        let auth = unmarshal_error(&format!(r#"{{"name":"AuthExpired","message":"{CANARY}"}}"#));
+        assert_eq!(auth, Error::AuthExpired);
+        assert_masked(&auth);
+
+        let desktop = unmarshal_error(&format!(
+            r#"{{"name":"DesktopSessionExpired","message":"{CANARY}"}}"#
+        ));
+        assert_eq!(desktop, Error::DesktopSessionExpired);
+        assert_masked(&desktop);
     }
 
     #[test]
-    fn falls_back_to_runtime_error_for_plain_text() {
-        let err = unmarshal_error("unexpected wasm trap");
-        assert!(matches!(err, Error::Runtime(ref msg) if msg == "unexpected wasm trap"));
+    fn unmarshals_generic_core_error_with_prefix_and_masks_name_and_message() {
+        let raw = format!(r#"Plugin error: {{"name":"Internal","message":"{CANARY}"}}"#);
+        let err = unmarshal_error(&raw);
+        assert_eq!(
+            err,
+            Error::Core {
+                kind: CoreErrorKind::Internal,
+            }
+        );
+        assert_masked(&err);
+
+        let custom_name = format!(r#"{{"name":"{CANARY}","message":"{CANARY}"}}"#);
+        let other = unmarshal_error(&custom_name);
+        assert_eq!(
+            other,
+            Error::Core {
+                kind: CoreErrorKind::Other,
+            }
+        );
+        assert_masked(&other);
+    }
+
+    #[test]
+    fn falls_back_to_masked_runtime_error_for_plain_text() {
+        let err = unmarshal_error(&format!("unexpected trap: {CANARY}"));
+        assert_eq!(
+            err,
+            Error::Runtime {
+                kind: RuntimeErrorKind::Other,
+            }
+        );
+        assert_masked(&err);
     }
 
     #[test]
     fn serialization_error_never_quotes_input_values() {
         let serde_err =
-            serde_json::from_str::<u64>(r#""SECRET_MARKER_XYZ""#).expect_err("type err");
+            serde_json::from_str::<u64>(&format!(r#""{CANARY}""#)).expect_err("type err");
         let err = Error::from(serde_err);
-        let display = format!("{err}");
-        let debug = format!("{err:?}");
-        assert!(!display.contains("SECRET_MARKER_XYZ"), "{display}");
-        assert!(!debug.contains("SECRET_MARKER_XYZ"), "{debug}");
+        assert!(matches!(err, Error::Serialization { .. }));
+        assert_masked(&err);
     }
 }

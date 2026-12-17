@@ -87,7 +87,10 @@ fn verify_password_item(client: &Client, vault_id: &str, vault_name: &str) {
         .secrets()
         .resolve(&format!("op://{vault_name}/sdk-rs-live-password/password"))
         .expect("resolve password");
-    assert_eq!(resolved, "dummy-generated-secret");
+    assert!(
+        resolved == "dummy-generated-secret",
+        "resolved password did not match expected value"
+    );
 
     let resolved_custom = client
         .secrets()
@@ -95,7 +98,10 @@ fn verify_password_item(client: &Client, vault_id: &str, vault_name: &str) {
             "op://{vault_name}/sdk-rs-live-password/custom_field"
         ))
         .expect("resolve custom field");
-    assert_eq!(resolved_custom, "sample-value");
+    assert!(
+        resolved_custom == "sample-value",
+        "resolved custom field did not match expected value"
+    );
 
     client
         .items()
@@ -133,7 +139,10 @@ fn verify_document_and_archive(client: &Client, vault_id: &str) {
         .files()
         .read(vault_id, &doc_item.id, doc_attr)
         .expect("download document");
-    assert_eq!(downloaded, binary_payload);
+    assert!(
+        downloaded == binary_payload,
+        "downloaded document bytes did not match uploaded payload"
+    );
 
     client
         .items()

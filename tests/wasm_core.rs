@@ -22,11 +22,12 @@ fn validate_secret_reference_rejects_invalid_uris() {
     let err = Secrets::validate_secret_reference("not-a-reference")
         .expect_err("missing op:// prefix must fail");
     assert!(matches!(err, Error::Core { .. }));
-    assert!(err.to_string().contains("op://"), "unexpected error: {err}");
+    assert!(!err.to_string().contains("not-a-reference"), "{err}");
 
     let err = Secrets::validate_secret_reference("op://vault-only")
         .expect_err("incomplete URI must fail");
     assert!(matches!(err, Error::Core { .. }));
+    assert!(!err.to_string().contains("vault-only"), "{err}");
 }
 
 #[test]
@@ -74,8 +75,12 @@ fn client_builder_rejects_empty_and_malformed_tokens() {
         .build()
         .expect_err("malformed token must be rejected by core.wasm");
     assert!(
-        matches!(err, Error::Core { .. } | Error::Runtime(_)),
+        matches!(err, Error::Core { .. } | Error::Runtime { .. }),
         "unexpected error variant: {err:?}"
+    );
+    assert!(
+        !format!("{err} {err:?}").contains("invalid-not-a-real-token"),
+        "error echoed input token: {err:?}"
     );
 }
 

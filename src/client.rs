@@ -117,7 +117,7 @@ impl ClientBuilder {
     pub fn build(self) -> Result<Client> {
         if self.config.service_account_token.trim().is_empty() {
             return Err(Error::InvalidConfig(
-                "service account token must not be empty".to_owned(),
+                "service account token must not be empty",
             ));
         }
         let core = get_extism_core()?;
@@ -740,5 +740,124 @@ mod tests {
             "EnvironmentsDeleteSecret",
             &["environment_name_id", "secret_name"],
         );
+    }
+
+    #[test]
+    fn nested_debug_surfaces_redact_all_sensitive_fields() {
+        use crate::core::{Invocation, InvokeConfig, Parameters, params};
+        use crate::types::{
+            AddressFieldDetails, AutofillBehavior, ItemField, ItemFieldDetails, ItemFieldType,
+            ItemUpdateFailureReason, ItemsGetAllError, OtpFieldDetails, ResolveAllResponse,
+            ResolveReferenceError, ResolvedReference, Response, Website,
+        };
+        use std::collections::HashMap;
+
+        const CANARY: &str = "NESTED_CANARY_77319";
+        let quiet = |v: &dyn fmt::Debug| !format!("{v:?} {v:#?}").contains(CANARY);
+
+        let otp = OtpFieldDetails {
+            code: Some(CANARY.to_owned()),
+            error_message: Some(CANARY.to_owned()),
+        };
+        assert!(quiet(&otp));
+
+        let addr = AddressFieldDetails {
+            street: CANARY.to_owned(),
+            city: CANARY.to_owned(),
+            country: CANARY.to_owned(),
+            zip: CANARY.to_owned(),
+            state: CANARY.to_owned(),
+        };
+        assert!(quiet(&addr));
+
+        let field = ItemField {
+            id: "f1".to_owned(),
+            title: "f1".to_owned(),
+            section_id: None,
+            field_type: ItemFieldType::Totp,
+            value: CANARY.to_owned(),
+            details: Some(ItemFieldDetails::Otp(otp)),
+        };
+        assert!(quiet(&field));
+
+        let website = Website {
+            url: format!("https://example.invalid/?q={CANARY}"),
+            label: "site".to_owned(),
+            autofill_behavior: AutofillBehavior::Never,
+        };
+        assert!(quiet(&website));
+
+        let mut item: crate::types::Item =
+            serde_json::from_value(sample_item_json()).expect("sample item");
+        item.fields.push(field);
+        item.websites.push(website);
+        assert!(quiet(&item));
+
+        let invoke = InvokeConfig {
+            invocation: Invocation {
+                client_id: Some(1),
+                parameters: Parameters {
+                    name: "SecretsResolve".to_owned(),
+                    parameters: params([("secret_reference", Value::String(CANARY.to_owned()))]),
+                },
+            },
+        };
+        assert!(quiet(&invoke));
+
+        let mut responses = HashMap::new();
+        responses.insert(
+            format!("op://v/i/{CANARY}"),
+            Response {
+                content: Some(ResolvedReference {
+                    secret: CANARY.to_owned(),
+                    item_id: "i1".to_owned(),
+                    vault_id: "v1".to_owned(),
+                }),
+                error: Some(ResolveReferenceError::Parsing(CANARY.to_owned())),
+            },
+        );
+        let resolve_all = ResolveAllResponse {
+            individual_responses: responses,
+        };
+        assert!(quiet(&resolve_all));
+        assert!(quiet(&ResolveReferenceError::UnableToGenerateTotpCode(
+            CANARY.to_owned()
+        )));
+        assert!(quiet(&ItemUpdateFailureReason::ItemValidationError(
+            CANARY.to_owned()
+        )));
+        assert!(quiet(&ItemUpdateFailureReason::Internal(CANARY.to_owned())));
+        assert!(quiet(&ItemsGetAllError::Internal(CANARY.to_owned())));
+    }
+
+    #[test]
+    fn core_wrapper_enforces_message_limit_on_init_and_invoke() {
+        use crate::core::{Invocation, InvokeConfig, MESSAGE_LIMIT, Parameters, params};
+
+        let core = MockCore::with_response("1");
+        let wrapper = CoreWrapper::new(Arc::clone(&core) as Arc<dyn Core>);
+
+        let mut oversized_config = ClientConfig::default_config();
+        oversized_config.integration_name = "x".repeat(MESSAGE_LIMIT);
+        let err = wrapper
+            .init_client(&oversized_config)
+            .expect_err("oversized init must fail before transport");
+        assert!(matches!(err, Error::MessageTooLarge { .. }), "{err:?}");
+        assert!(core.inits.lock().expect("lock").is_empty());
+
+        let oversized_call = InvokeConfig {
+            invocation: Invocation {
+                client_id: Some(1),
+                parameters: Parameters {
+                    name: "ItemsCreate".to_owned(),
+                    parameters: params([("payload", Value::String("x".repeat(MESSAGE_LIMIT)))]),
+                },
+            },
+        };
+        let err = wrapper
+            .invoke(&oversized_call)
+            .expect_err("oversized invoke must fail before transport");
+        assert!(matches!(err, Error::MessageTooLarge { .. }), "{err:?}");
+        assert!(core.invokes.lock().expect("lock").is_empty());
     }
 }

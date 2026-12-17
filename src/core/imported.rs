@@ -47,6 +47,20 @@ fn local_offset_imported_fn() -> Function {
     .with_namespace("op-time")
 }
 
+/// Upper bound on a single CSPRNG allocation requested by `core.wasm` (1 MiB).
+const MAX_RANDOM_FILL_LEN: u64 = 1024 * 1024;
+
+fn validate_random_fill_len(raw_len: i32) -> Result<u64, ExtismError> {
+    let len = u64::try_from(raw_len)
+        .map_err(|_| ExtismError::msg("random_fill_imported: negative length rejected"))?;
+    if len > MAX_RANDOM_FILL_LEN {
+        return Err(ExtismError::msg(
+            "random_fill_imported: requested length exceeds limit",
+        ));
+    }
+    Ok(len)
+}
+
 fn random_fill_callback(
     plugin: &mut CurrentPlugin,
     inputs: &[Val],
@@ -57,7 +71,7 @@ fn random_fill_callback(
         .first()
         .and_then(Val::i32)
         .ok_or_else(|| ExtismError::msg("random_fill_imported: missing i32 length argument"))?;
-    let len = u64::from(raw_len.cast_unsigned());
+    let len = validate_random_fill_len(raw_len)?;
     let out = outputs
         .first_mut()
         .ok_or_else(|| ExtismError::msg("random_fill_imported: missing i64 output slot"))?;
@@ -69,8 +83,7 @@ fn random_fill_callback(
 
     let handle = plugin.memory_alloc(len)?;
     let target = plugin.memory_bytes_mut(handle)?;
-    getrandom::fill(target)
-        .map_err(|err| ExtismError::msg(format!("random_fill_imported: CSPRNG failed: {err}")))?;
+    getrandom::fill(target).map_err(|_| ExtismError::msg("random_fill_imported: CSPRNG failed"))?;
 
     *out = Val::I64(handle.offset().cast_signed());
     Ok(())
@@ -126,5 +139,19 @@ mod tests {
     fn unix_time_millis_is_positive() {
         let now = unix_time_millis().expect("valid system clock");
         assert!(now > 1_700_000_000_000);
+    }
+
+    #[test]
+    fn random_fill_rejects_negative_and_oversized_lengths() {
+        assert_eq!(validate_random_fill_len(0).expect("zero"), 0);
+        assert_eq!(validate_random_fill_len(32).expect("32"), 32);
+        assert_eq!(
+            validate_random_fill_len(1024 * 1024).expect("1 MiB"),
+            1024 * 1024
+        );
+        assert!(validate_random_fill_len(-1).is_err());
+        assert!(validate_random_fill_len(i32::MIN).is_err());
+        assert!(validate_random_fill_len(1024 * 1024 + 1).is_err());
+        assert!(validate_random_fill_len(i32::MAX).is_err());
     }
 }

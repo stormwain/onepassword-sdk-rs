@@ -6,9 +6,10 @@ use std::time::Duration;
 use extism::{DebugOptions, Manifest, Plugin, PluginBuilder, Wasm};
 use wasmtime::ProfilingStrategy;
 
+use super::http::http_functions;
 use super::imported::imported_functions;
 use super::{Core, CoreWrapper, MESSAGE_LIMIT};
-use crate::errors::{Error, Result, unmarshal_error};
+use crate::errors::{Error, Result, RuntimeErrorKind, unmarshal_error};
 
 /// Embedded 1Password SDK WebAssembly core (`1Password/onepassword-sdk-go` v0.5.0),
 /// copied into `OUT_DIR/core.wasm` after SHA-256 verification by `build.rs`.
@@ -23,25 +24,16 @@ const RELEASE_CLIENT_FN: &str = "release_client";
 
 static SHARED_CORE: Mutex<Option<Arc<ExtismCore>>> = Mutex::new(None);
 
-/// Returns all 1Password hosts permitted for outbound HTTP calls from `core.wasm`.
+/// Returns approved production 1Password hosts permitted for outbound HTTPS calls.
+///
+/// The custom HTTP transport in `core::http` enforces strict HTTPS and production
+/// domain validation on every request and every redirect hop; this manifest allowlist
+/// mirrors the same production-only domains as defense in depth.
 pub(crate) fn allowed_1p_hosts() -> Vec<String> {
-    [
-        "*.1password.com",
-        "*.1password.ca",
-        "*.1password.eu",
-        "*.b5staging.com",
-        "*.b5dev.com",
-        "*.b5dev.ca",
-        "*.b5dev.eu",
-        "*.b5test.com",
-        "*.b5test.ca",
-        "*.b5test.eu",
-        "*.b5rev.com",
-        "*.b5local.com",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+    ["*.1password.com", "*.1password.ca", "*.1password.eu"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Initializes or returns the process-wide shared `ExtismCore`.
@@ -62,9 +54,9 @@ where
     C: Core + 'static,
     F: FnOnce() -> Result<Arc<C>>,
 {
-    let mut guard = slot
-        .lock()
-        .map_err(|_| Error::Runtime("shared core lock poisoned".to_owned()))?;
+    let mut guard = slot.lock().map_err(|_| Error::Runtime {
+        kind: RuntimeErrorKind::LockPoisoned,
+    })?;
     if let Some(existing) = guard.as_ref() {
         return Ok(CoreWrapper::new(Arc::clone(existing) as Arc<dyn Core>));
     }
@@ -77,9 +69,11 @@ fn load_wasm() -> Result<Plugin> {
     let manifest = Manifest::new([Wasm::data(CORE_WASM)])
         .with_allowed_hosts(allowed_1p_hosts().into_iter())
         .with_timeout(CALL_TIMEOUT);
+    let mut functions = imported_functions();
+    functions.extend(http_functions());
     PluginBuilder::new(manifest)
         .with_wasi(false)
-        .with_functions(imported_functions())
+        .with_functions(functions)
         .with_debug_options(DebugOptions {
             profiling_strategy: ProfilingStrategy::None,
             coredump: None,
@@ -88,10 +82,8 @@ fn load_wasm() -> Result<Plugin> {
         })
         .with_cache_disabled()
         .build()
-        .map_err(|err| {
-            Error::Runtime(format!(
-                "failed to initialize 1Password SDK WASM core: {err}"
-            ))
+        .map_err(|_| Error::Runtime {
+            kind: RuntimeErrorKind::PluginInit,
         })
 }
 
@@ -102,10 +94,9 @@ pub(crate) struct ExtismCore {
 
 impl ExtismCore {
     fn call(&self, function_name: &str, payload: &[u8]) -> Result<Vec<u8>> {
-        let mut plugin = self
-            .plugin
-            .lock()
-            .map_err(|_| Error::Runtime("1Password SDK WASM core lock poisoned".to_owned()))?;
+        let mut plugin = self.plugin.lock().map_err(|_| Error::Runtime {
+            kind: RuntimeErrorKind::LockPoisoned,
+        })?;
         plugin
             .call::<&[u8], Vec<u8>>(function_name, payload)
             .map_err(|err| unmarshal_error(&err.to_string()))
@@ -114,6 +105,12 @@ impl ExtismCore {
 
 impl Core for ExtismCore {
     fn init_client(&self, config: &[u8]) -> Result<Vec<u8>> {
+        if config.len() > MESSAGE_LIMIT {
+            return Err(Error::MessageTooLarge {
+                size: config.len(),
+                limit: MESSAGE_LIMIT,
+            });
+        }
         self.call(INIT_CLIENT_FN, config)
     }
 
@@ -192,7 +189,9 @@ mod tests {
 
         let first = get_extism_core_with(&slot, || {
             calls.fetch_add(1, Ordering::SeqCst);
-            Err(Error::Runtime("transient init error".to_owned()))
+            Err(Error::Runtime {
+                kind: RuntimeErrorKind::PluginInit,
+            })
         });
         assert!(first.is_err());
 
