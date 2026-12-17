@@ -77,6 +77,21 @@ fn load_wasm() -> Result<(Plugin, Arc<Mutex<HttpState>>)> {
     Ok((plugin, http_state))
 }
 
+/// Ensures `allow_file_download_redirect` is always cleared when an Extism call exits,
+/// even if a host callback or plugin trap unwinds.
+struct CallScopeGuard<'a> {
+    http_state: &'a Mutex<HttpState>,
+}
+
+impl Drop for CallScopeGuard<'_> {
+    fn drop(&mut self) {
+        self.http_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_call_eligibility();
+    }
+}
+
 /// Extism-backed [`Core`] implementation shared across clients.
 pub(crate) struct ExtismCore {
     plugin: Mutex<Plugin>,
@@ -84,36 +99,51 @@ pub(crate) struct ExtismCore {
 }
 
 impl ExtismCore {
-    fn call(&self, function_name: &str, payload: &[u8]) -> Result<Vec<u8>> {
+    fn call(
+        &self,
+        function_name: &str,
+        payload: &[u8],
+        allow_file_download_redirect: bool,
+    ) -> Result<Vec<u8>> {
         let mut plugin = self.plugin.lock().map_err(|_| Error::Runtime {
             kind: RuntimeErrorKind::LockPoisoned,
         })?;
-        if let Ok(mut state) = self.http_state.lock() {
-            state.reset();
-        }
-        plugin
-            .call::<&[u8], Vec<u8>>(function_name, payload)
-            .map_err(|err| {
-                let (status, transport_err) =
-                    self.http_state.lock().map_or((0, None), |mut state| {
-                        (state.last_status, state.transport_error.take())
-                    });
-                classify_error(&err.to_string(), status, transport_err)
-            })
+        self.http_state
+            .lock()
+            .map_err(|_| Error::Runtime {
+                kind: RuntimeErrorKind::LockPoisoned,
+            })?
+            .begin_call(allow_file_download_redirect);
+        let _guard = CallScopeGuard {
+            http_state: &self.http_state,
+        };
+        let outcome = plugin.call::<&[u8], Vec<u8>>(function_name, payload);
+        let (status, transport_err) = self
+            .http_state
+            .lock()
+            .map_err(|_| Error::Runtime {
+                kind: RuntimeErrorKind::LockPoisoned,
+            })?
+            .finish_call();
+        outcome.map_err(|err| classify_error(&err.to_string(), status, transport_err))
     }
 }
 
 impl Core for ExtismCore {
     fn init_client(&self, config: &[u8]) -> Result<Vec<u8>> {
-        self.call(INIT_CLIENT_FN, config)
+        self.call(INIT_CLIENT_FN, config, false)
     }
 
     fn invoke(&self, invoke_config: &[u8]) -> Result<Vec<u8>> {
-        self.call(INVOKE_FN, invoke_config)
+        self.call(INVOKE_FN, invoke_config, false)
+    }
+
+    fn invoke_file_read(&self, invoke_config: &[u8]) -> Result<Vec<u8>> {
+        self.call(INVOKE_FN, invoke_config, true)
     }
 
     fn release_client(&self, client_id: &[u8]) {
-        let _ = self.call(RELEASE_CLIENT_FN, client_id);
+        let _ = self.call(RELEASE_CLIENT_FN, client_id, false);
     }
 }
 
@@ -144,6 +174,34 @@ mod tests {
         assert!(plugin.function_exists(INIT_CLIENT_FN));
         assert!(plugin.function_exists(INVOKE_FN));
         assert!(plugin.function_exists(RELEASE_CLIENT_FN));
+    }
+
+    #[test]
+    fn file_download_eligibility_never_leaks_to_following_operation() {
+        let state = Mutex::new(HttpState::default());
+        {
+            let mut locked = state.lock().expect("lock");
+            locked.begin_call(true);
+            assert!(locked.allows_file_download_redirect());
+            locked.reset_http_attempt();
+            assert!(
+                locked.allows_file_download_redirect(),
+                "per-HTTP reset must preserve current ItemsFilesRead eligibility"
+            );
+            let _ = locked.finish_call();
+            assert!(!locked.allows_file_download_redirect());
+        }
+        {
+            let mut locked = state.lock().expect("lock");
+            locked.begin_call(true);
+        }
+        {
+            let _guard = CallScopeGuard { http_state: &state };
+        }
+        assert!(
+            !state.lock().expect("lock").allows_file_download_redirect(),
+            "CallScopeGuard must clear eligibility on exit"
+        );
     }
 
     #[test]

@@ -31,6 +31,9 @@ pub(crate) const DEFAULT_REQUEST_LIBRARY_VERSION: &str = env!("ONEPASSWORD_UREQ_
 pub(crate) trait Core: Send + Sync {
     fn init_client(&self, config: &[u8]) -> Result<Vec<u8>>;
     fn invoke(&self, invoke_config: &[u8]) -> Result<Vec<u8>>;
+    fn invoke_file_read(&self, invoke_config: &[u8]) -> Result<Vec<u8>> {
+        self.invoke(invoke_config)
+    }
     fn release_client(&self, client_id: &[u8]);
 }
 
@@ -58,6 +61,18 @@ impl CoreWrapper {
     }
 
     pub(crate) fn invoke(&self, invoke_config: &InvokeConfig) -> Result<String> {
+        self.call_invoke(invoke_config, false)
+    }
+
+    pub(crate) fn invoke_file_read(&self, invoke_config: &InvokeConfig) -> Result<String> {
+        self.call_invoke(invoke_config, true)
+    }
+
+    fn call_invoke(
+        &self,
+        invoke_config: &InvokeConfig,
+        allow_file_download_redirect: bool,
+    ) -> Result<String> {
         let encoded = serde_json::to_vec(invoke_config)?;
         if encoded.len() > MESSAGE_LIMIT {
             return Err(Error::MessageTooLarge {
@@ -65,7 +80,11 @@ impl CoreWrapper {
                 limit: MESSAGE_LIMIT,
             });
         }
-        let res = self.inner.invoke(&encoded)?;
+        let res = if allow_file_download_redirect {
+            self.inner.invoke_file_read(&encoded)?
+        } else {
+            self.inner.invoke(&encoded)?
+        };
         String::from_utf8(res).map_err(|_| Error::Runtime {
             kind: RuntimeErrorKind::InvalidResponse,
         })
@@ -197,6 +216,18 @@ impl InnerClient {
                 client_id: Some(self.id),
                 parameters: Parameters {
                     name: method_name.to_owned(),
+                    parameters: params,
+                },
+            },
+        })
+    }
+
+    pub(crate) fn invoke_file_read(&self, params: Map<String, Value>) -> Result<String> {
+        self.core.invoke_file_read(&InvokeConfig {
+            invocation: Invocation {
+                client_id: Some(self.id),
+                parameters: Parameters {
+                    name: "ItemsFilesRead".to_owned(),
                     parameters: params,
                 },
             },

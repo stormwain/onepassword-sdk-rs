@@ -4,16 +4,18 @@
 //! functions with a transport that:
 //! - enforces HTTPS on approved production 1Password API origins (`*.1password.{com,ca,eu}:443`)
 //!   for all initial requests;
-//! - disables automatic redirects in `ureq`, keeping every non-`GET`/`HEAD` request and every
-//!   request with a body strictly same-origin;
-//! - permits at most one cross-origin redirect on a bodyless `GET`/`HEAD` request to documented
-//!   1Password file-download domains (`*.1passwordusercontent.{com,ca,eu}:443` or
-//!   `*.1password.{com,ca,eu}:443`), clearing all request headers before following the hop;
+//! - disables automatic redirects in `ureq`, keeping every non-`ItemsFilesRead` call, every
+//!   non-`GET` request, and every request with a body strictly same-origin (decided once from
+//!   the original request before entering the redirect loop);
+//! - permits `ItemsFilesRead` alone, on an initial bodyless `GET`, to follow at most one
+//!   cross-origin redirect from a validated regional API origin (`*.1password.<region>:443`)
+//!   to a strict subdomain of the matching regional user-content domain
+//!   (`*.1passwordusercontent.<region>:443`, per `https://support.1password.com/ports-domains/`),
+//!   clearing all request headers before sending a fresh bodyless `GET`;
 //! - ignores environment proxy variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`);
 //! - bounds both total call duration and maximum response body size;
-//! - records last HTTP status and transport failure kind in [`HttpState`] so the core wrapper
-//!   can classify HTTP 429/5xx, disallowed origins (scheme/host/port only), and transport
-//!   failures without exposing wire text or URL paths/queries.
+//! - records only fixed enum classifications, status codes, and hop counts in [`HttpState`] —
+//!   never storing untrusted URLs, hostnames, schemes, paths, queries, or headers.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -27,35 +29,46 @@ use serde::Deserialize;
 use url::{Host, Url};
 
 use super::MESSAGE_LIMIT;
-use crate::errors::RefusedOrigin;
-
-/// Approved production 1Password API parent domains.
-const ALLOWED_API_DOMAINS: [&str; 3] = ["1password.com", "1password.ca", "1password.eu"];
-
-/// Approved 1Password user-content domains for documented saved-file download redirects
-/// (`https://support.1password.com/ports-domains/`).
-const ALLOWED_CONTENT_DOMAINS: [&str; 3] = [
-    "1passwordusercontent.com",
-    "1passwordusercontent.ca",
-    "1passwordusercontent.eu",
-];
+use crate::errors::{DestinationClass, TransportPhase, TransportReason};
 
 /// Maximum number of total redirects permitted for a single HTTP request.
 const MAX_REDIRECTS: usize = 5;
 
-/// Maximum number of cross-origin download redirects permitted on a bodyless GET/HEAD request.
+/// Maximum number of cross-origin content redirects permitted for `ItemsFilesRead`.
 const MAX_CROSS_ORIGIN_DOWNLOAD_HOPS: usize = 1;
 
 /// Default timeout when the plugin manifest has no remaining deadline.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Classified host-side HTTP transport failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 1Password regional domain partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiRegion {
+    Com,
+    Ca,
+    Eu,
+}
+
+impl ApiRegion {
+    const fn content_parent(self) -> &'static str {
+        match self {
+            Self::Com => "1passwordusercontent.com",
+            Self::Ca => "1passwordusercontent.ca",
+            Self::Eu => "1passwordusercontent.eu",
+        }
+    }
+}
+
+/// Classified host-side HTTP transport failure (fixed enums only, zero untrusted strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransportFailure {
-    /// Request or redirect targeted a disallowed origin (scheme, host, port only).
-    DisallowedOrigin(RefusedOrigin),
-    /// Request or redirect was blocked by non-origin policy (malformed URL, userinfo, hop limit).
-    Policy,
+    /// Request or redirect violated the transport policy.
+    Policy {
+        phase: TransportPhase,
+        reason: TransportReason,
+        destination: DestinationClass,
+        status: u16,
+        hop: u8,
+    },
     /// Request or response read exceeded the call deadline.
     Timeout,
     /// DNS, TCP, TLS, or HTTP wire transport failed.
@@ -64,17 +77,41 @@ pub(crate) enum TransportFailure {
     ResponseLimit,
 }
 
-/// Shared transport status recorded per host HTTP call.
+/// Shared transport status and per-call operation eligibility recorded across host callbacks.
 #[derive(Debug, Default)]
 pub(crate) struct HttpState {
-    pub(crate) last_status: u16,
-    pub(crate) transport_error: Option<TransportFailure>,
+    last_status: u16,
+    transport_error: Option<TransportFailure>,
+    allow_file_download_redirect: bool,
 }
 
 impl HttpState {
-    pub(crate) fn reset(&mut self) {
+    /// Starts a serialized WASM call with explicit operation eligibility.
+    pub(crate) fn begin_call(&mut self, allow_file_download_redirect: bool) {
         self.last_status = 0;
         self.transport_error = None;
+        self.allow_file_download_redirect = allow_file_download_redirect;
+    }
+
+    /// Resets per-HTTP-request status/error without touching current call eligibility.
+    pub(crate) fn reset_http_attempt(&mut self) {
+        self.last_status = 0;
+        self.transport_error = None;
+    }
+
+    /// Clears call eligibility and returns `(last_status, transport_error)`.
+    pub(crate) fn finish_call(&mut self) -> (u16, Option<TransportFailure>) {
+        self.allow_file_download_redirect = false;
+        (self.last_status, self.transport_error.take())
+    }
+
+    /// Unconditionally revokes file-download redirect eligibility.
+    pub(crate) fn clear_call_eligibility(&mut self) {
+        self.allow_file_download_redirect = false;
+    }
+
+    pub(crate) const fn allows_file_download_redirect(&self) -> bool {
+        self.allow_file_download_redirect
     }
 }
 
@@ -176,7 +213,10 @@ fn http_request_callback(
     outputs: &mut [Val],
     user_data: UserData<Arc<Mutex<HttpState>>>,
 ) -> Result<(), ExtismError> {
-    with_http_state(&user_data, HttpState::reset)?;
+    let allow_file_download = with_http_state(&user_data, |state| {
+        state.reset_http_attempt();
+        state.allows_file_download_redirect()
+    })?;
 
     let req_offset = inputs
         .first()
@@ -208,7 +248,7 @@ fn http_request_callback(
             if borrowed.len() > MESSAGE_LIMIT {
                 let _ = plugin.memory_free(body_handle);
                 let _ = with_http_state(&user_data, |state| {
-                    state.transport_error = Some(TransportFailure::Policy);
+                    state.transport_error = Some(TransportFailure::ResponseLimit);
                 });
                 return Err(ExtismError::msg("http_request body exceeds message limit"));
             }
@@ -224,7 +264,7 @@ fn http_request_callback(
 
     let req = req_result.map_err(|_| ExtismError::msg("http_request malformed request JSON"))?;
     let timeout = plugin.time_remaining().unwrap_or(DEFAULT_REQUEST_TIMEOUT);
-    let policy = TransportPolicy::production(timeout, MESSAGE_LIMIT);
+    let policy = TransportPolicy::production(timeout, MESSAGE_LIMIT, allow_file_download);
 
     let response = match execute_http(
         &policy,
@@ -251,12 +291,73 @@ fn http_request_callback(
     Ok(())
 }
 
-fn refused_origin(url: &Url) -> RefusedOrigin {
-    RefusedOrigin {
-        scheme: url.scheme().to_owned(),
-        host: url.host_str().unwrap_or("<none>").to_owned(),
-        port: url.port_or_known_default(),
+fn classify_destination(url: &Url) -> DestinationClass {
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            if is_subdomain_of(domain, "1password.com") {
+                DestinationClass::ApiCom
+            } else if is_subdomain_of(domain, "1password.ca") {
+                DestinationClass::ApiCa
+            } else if is_subdomain_of(domain, "1password.eu") {
+                DestinationClass::ApiEu
+            } else if is_subdomain_of(domain, "1passwordusercontent.com") {
+                DestinationClass::ContentCom
+            } else if is_subdomain_of(domain, "1passwordusercontent.ca") {
+                DestinationClass::ContentCa
+            } else if is_subdomain_of(domain, "1passwordusercontent.eu") {
+                DestinationClass::ContentEu
+            } else {
+                DestinationClass::OtherDomain
+            }
+        }
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => DestinationClass::IpLiteral,
+        None => DestinationClass::Unknown,
     }
+}
+
+fn api_region_of(host: &str) -> Option<ApiRegion> {
+    if is_subdomain_of(host, "1password.com") {
+        Some(ApiRegion::Com)
+    } else if is_subdomain_of(host, "1password.ca") {
+        Some(ApiRegion::Ca)
+    } else if is_subdomain_of(host, "1password.eu") {
+        Some(ApiRegion::Eu)
+    } else {
+        None
+    }
+}
+
+fn content_region_of(host: &str) -> Option<ApiRegion> {
+    if is_subdomain_of(host, "1passwordusercontent.com") {
+        Some(ApiRegion::Com)
+    } else if is_subdomain_of(host, "1passwordusercontent.ca") {
+        Some(ApiRegion::Ca)
+    } else if is_subdomain_of(host, "1passwordusercontent.eu") {
+        Some(ApiRegion::Eu)
+    } else {
+        None
+    }
+}
+
+fn is_subdomain_of(host: &str, parent: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.ends_with('.') || host.starts_with('.') {
+        return false;
+    }
+    let lowered = host.to_ascii_lowercase();
+    let Some(prefix) = lowered.strip_suffix(&format!(".{parent}")) else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.split('.').all(is_valid_dns_label)
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 struct TransportPolicy {
@@ -264,6 +365,7 @@ struct TransportPolicy {
     timeout: Duration,
     max_response_bytes: usize,
     max_redirects: usize,
+    allow_file_download_redirect: bool,
     #[cfg(test)]
     allow_loopback_ports: Vec<u16>,
     #[cfg(test)]
@@ -271,12 +373,17 @@ struct TransportPolicy {
 }
 
 impl TransportPolicy {
-    const fn production(timeout: Duration, max_response_bytes: usize) -> Self {
+    const fn production(
+        timeout: Duration,
+        max_response_bytes: usize,
+        allow_file_download_redirect: bool,
+    ) -> Self {
         Self {
             https_only: true,
             timeout,
             max_response_bytes,
             max_redirects: MAX_REDIRECTS,
+            allow_file_download_redirect,
             #[cfg(test)]
             allow_loopback_ports: Vec::new(),
             #[cfg(test)]
@@ -297,105 +404,143 @@ impl TransportPolicy {
         }
     }
 
-    fn validate_initial_url(&self, url: &Url) -> Result<(), (TransportFailure, &'static str)> {
-        self.validate_url_with(url, false)
-    }
-
-    fn validate_download_redirect_url(
+    fn validate_initial_url(
         &self,
         url: &Url,
-    ) -> Result<(), (TransportFailure, &'static str)> {
-        self.validate_url_with(url, true)
-    }
+    ) -> Result<Option<ApiRegion>, (TransportFailure, &'static str)> {
+        let dest = classify_destination(url);
+        let refuse = |reason, msg| {
+            Err((
+                TransportFailure::Policy {
+                    phase: TransportPhase::Initial,
+                    reason,
+                    destination: dest,
+                    status: 0,
+                    hop: 0,
+                },
+                msg,
+            ))
+        };
 
-    fn validate_url_with(
-        &self,
-        url: &Url,
-        allow_content_domains: bool,
-    ) -> Result<(), (TransportFailure, &'static str)> {
         if !url.username().is_empty() || url.password().is_some() {
-            return Err((TransportFailure::Policy, "HTTP URL userinfo is not allowed"));
+            return refuse(
+                TransportReason::DisallowedUserinfo,
+                "HTTP URL userinfo is not allowed",
+            );
         }
 
         #[cfg(test)]
         if let Some(port) = url.port()
             && url.scheme() == "http"
             && url.host_str() == Some("127.0.0.1")
-            && (self.allow_loopback_ports.contains(&port)
-                || (allow_content_domains && self.allow_download_loopback_ports.contains(&port)))
+            && self.allow_loopback_ports.contains(&port)
+        {
+            return Ok(None);
+        }
+
+        if self.https_only && url.scheme() != "https" {
+            return refuse(
+                TransportReason::DisallowedScheme,
+                "HTTP request must use HTTPS",
+            );
+        }
+        if !matches!(url.port(), None | Some(443)) {
+            return refuse(
+                TransportReason::DisallowedPort,
+                "HTTP request uses disallowed port",
+            );
+        }
+        let Some(Host::Domain(domain)) = url.host() else {
+            return refuse(
+                TransportReason::DisallowedHost,
+                "HTTP request requires a domain host",
+            );
+        };
+        let Some(region) = api_region_of(domain) else {
+            return refuse(
+                TransportReason::DisallowedHost,
+                "HTTP request host is not allowed",
+            );
+        };
+        Ok(Some(region))
+    }
+
+    fn validate_content_download_redirect(
+        &self,
+        url: &Url,
+        source_region: Option<ApiRegion>,
+        status: u16,
+        hop: u8,
+    ) -> Result<(), (TransportFailure, &'static str)> {
+        let dest = classify_destination(url);
+        let refuse = |reason, msg| {
+            Err((
+                TransportFailure::Policy {
+                    phase: TransportPhase::Redirect,
+                    reason,
+                    destination: dest,
+                    status,
+                    hop,
+                },
+                msg,
+            ))
+        };
+
+        if !url.username().is_empty() || url.password().is_some() {
+            return refuse(
+                TransportReason::DisallowedUserinfo,
+                "HTTP redirect URL userinfo is not allowed",
+            );
+        }
+
+        #[cfg(test)]
+        if source_region.is_none()
+            && let Some(port) = url.port()
+            && url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && self.allow_download_loopback_ports.contains(&port)
         {
             return Ok(());
         }
 
         if self.https_only && url.scheme() != "https" {
-            return Err((
-                TransportFailure::DisallowedOrigin(refused_origin(url)),
-                "HTTP request must use HTTPS",
-            ));
+            return refuse(
+                TransportReason::DisallowedScheme,
+                "HTTP redirect must use HTTPS",
+            );
         }
         if !matches!(url.port(), None | Some(443)) {
-            return Err((
-                TransportFailure::DisallowedOrigin(refused_origin(url)),
-                "HTTP request uses disallowed port",
-            ));
+            return refuse(
+                TransportReason::DisallowedPort,
+                "HTTP redirect uses disallowed port",
+            );
         }
         let Some(Host::Domain(domain)) = url.host() else {
-            return Err((
-                TransportFailure::DisallowedOrigin(refused_origin(url)),
-                "HTTP request requires a domain host",
-            ));
+            return refuse(
+                TransportReason::DisallowedHost,
+                "HTTP redirect requires a domain host",
+            );
         };
-        let allowed = if allow_content_domains {
-            is_approved_download_host(domain)
-        } else {
-            is_approved_api_host(domain)
+        let Some(region) = source_region else {
+            return refuse(
+                TransportReason::DisallowedHost,
+                "HTTP redirect host is not allowed",
+            );
         };
-        if !allowed {
-            return Err((
-                TransportFailure::DisallowedOrigin(refused_origin(url)),
-                "HTTP request host is not allowed",
-            ));
+        if is_subdomain_of(domain, region.content_parent()) {
+            return Ok(());
         }
-        Ok(())
+        if content_region_of(domain).is_some() {
+            return refuse(
+                TransportReason::RegionMismatch,
+                "HTTP download redirect crossed region boundary",
+            );
+        }
+        refuse(
+            TransportReason::DisallowedHost,
+            "HTTP download redirect host is not allowed",
+        )
     }
-}
-
-/// Validates that `host` is a strict subdomain of an approved production 1Password API domain.
-pub(crate) fn is_approved_api_host(host: &str) -> bool {
-    is_subdomain_of_any(host, &ALLOWED_API_DOMAINS)
-}
-
-/// Validates that `host` is a strict subdomain of an approved 1Password API or user-content domain.
-pub(crate) fn is_approved_download_host(host: &str) -> bool {
-    is_subdomain_of_any(host, &ALLOWED_API_DOMAINS)
-        || is_subdomain_of_any(host, &ALLOWED_CONTENT_DOMAINS)
-}
-
-fn is_subdomain_of_any(host: &str, parents: &[&str]) -> bool {
-    if host.is_empty() || host.len() > 253 || host.ends_with('.') || host.starts_with('.') {
-        return false;
-    }
-    let lowered = host.to_ascii_lowercase();
-    let Some(prefix) = parents
-        .iter()
-        .find_map(|parent| lowered.strip_suffix(&format!(".{parent}")))
-    else {
-        return false;
-    };
-    if prefix.is_empty() {
-        return false;
-    }
-    prefix.split('.').all(is_valid_dns_label)
-}
-
-fn is_valid_dns_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 struct HttpResponse {
@@ -429,20 +574,181 @@ fn send_single_hop(
     }
 
     let result = if let Some(bytes) = body {
-        let req = builder
-            .body(bytes)
-            .map_err(|_| (TransportFailure::Policy, "HTTP request build failed"))?;
+        let req = builder.body(bytes).map_err(|_| {
+            (
+                TransportFailure::Policy {
+                    phase: TransportPhase::Initial,
+                    reason: TransportReason::MalformedUrl,
+                    destination: classify_destination(url),
+                    status: 0,
+                    hop: 0,
+                },
+                "HTTP request build failed",
+            )
+        })?;
         agent.run(req)
     } else {
-        let req = builder
-            .body(())
-            .map_err(|_| (TransportFailure::Policy, "HTTP request build failed"))?;
+        let req = builder.body(()).map_err(|_| {
+            (
+                TransportFailure::Policy {
+                    phase: TransportPhase::Initial,
+                    reason: TransportReason::MalformedUrl,
+                    destination: classify_destination(url),
+                    status: 0,
+                    hop: 0,
+                },
+                "HTTP request build failed",
+            )
+        })?;
         agent.run(req)
     };
     result.map_err(|err| match err {
         ureq::Error::Timeout(_) => (TransportFailure::Timeout, "HTTP request timed out"),
         _ => (TransportFailure::Network, "HTTP transport error"),
     })
+}
+
+struct RequestState {
+    url: Url,
+    source_region: Option<ApiRegion>,
+    method: String,
+    headers: BTreeMap<String, String>,
+    body: Option<Vec<u8>>,
+    initial_bodyless_get: bool,
+    cross_origin_hops: usize,
+}
+
+fn redirect_policy_err(
+    reason: TransportReason,
+    destination: DestinationClass,
+    status: u16,
+    hop: u8,
+    msg: &'static str,
+) -> (TransportFailure, &'static str) {
+    (
+        TransportFailure::Policy {
+            phase: TransportPhase::Redirect,
+            reason,
+            destination,
+            status,
+            hop,
+        },
+        msg,
+    )
+}
+
+fn apply_same_origin_redirect(
+    state: &mut RequestState,
+    next_url: Url,
+    status: u16,
+    hop: u8,
+) -> Result<(), (TransportFailure, &'static str)> {
+    if !next_url.username().is_empty() || next_url.password().is_some() {
+        return Err(redirect_policy_err(
+            TransportReason::DisallowedUserinfo,
+            classify_destination(&next_url),
+            status,
+            hop,
+            "HTTP redirect URL userinfo is not allowed",
+        ));
+    }
+    if (status == 303 && state.method != "HEAD")
+        || (matches!(status, 301 | 302) && state.method == "POST")
+    {
+        "GET".clone_into(&mut state.method);
+        state.body = None;
+        state.headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("content-type")
+        });
+    }
+    state.url = next_url;
+    Ok(())
+}
+
+fn apply_cross_origin_redirect(
+    policy: &TransportPolicy,
+    state: &mut RequestState,
+    next_url: Url,
+    status: u16,
+    hop: u8,
+) -> Result<(), (TransportFailure, &'static str)> {
+    let dest = classify_destination(&next_url);
+    if !policy.allow_file_download_redirect {
+        return Err(redirect_policy_err(
+            TransportReason::CrossOriginNotAllowed,
+            dest,
+            status,
+            hop,
+            "HTTP cross-origin redirect is not allowed for this operation",
+        ));
+    }
+    if !state.initial_bodyless_get || state.method != "GET" || state.body.is_some() {
+        return Err(redirect_policy_err(
+            TransportReason::DisallowedMethodOrBody,
+            dest,
+            status,
+            hop,
+            "HTTP cross-origin redirect requires an initial bodyless GET",
+        ));
+    }
+    if state.cross_origin_hops >= MAX_CROSS_ORIGIN_DOWNLOAD_HOPS {
+        return Err(redirect_policy_err(
+            TransportReason::RedirectLimit,
+            dest,
+            status,
+            hop,
+            "HTTP cross-origin redirect limit exceeded",
+        ));
+    }
+    policy.validate_content_download_redirect(&next_url, state.source_region, status, hop)?;
+    state.headers.clear();
+    state.body = None;
+    state.cross_origin_hops += 1;
+    state.url = next_url;
+    Ok(())
+}
+
+fn resolve_redirect(
+    policy: &TransportPolicy,
+    state: &mut RequestState,
+    location_hdr: &ureq::http::HeaderValue,
+    status: u16,
+    hop: usize,
+) -> Result<(), (TransportFailure, &'static str)> {
+    let hop_u8 = u8::try_from(hop).unwrap_or(u8::MAX);
+    if hop == policy.max_redirects {
+        return Err(redirect_policy_err(
+            TransportReason::RedirectLimit,
+            classify_destination(&state.url),
+            status,
+            hop_u8,
+            "HTTP redirect limit exceeded",
+        ));
+    }
+    let location = location_hdr.to_str().map_err(|_| {
+        redirect_policy_err(
+            TransportReason::MalformedUrl,
+            DestinationClass::Unknown,
+            status,
+            hop_u8,
+            "HTTP redirect location invalid",
+        )
+    })?;
+    let next_url = state.url.join(location).map_err(|_| {
+        redirect_policy_err(
+            TransportReason::MalformedUrl,
+            DestinationClass::Unknown,
+            status,
+            hop_u8,
+            "HTTP redirect URL invalid",
+        )
+    })?;
+
+    if next_url.origin() == state.url.origin() {
+        apply_same_origin_redirect(state, next_url, status, hop_u8)
+    } else {
+        apply_cross_origin_redirect(policy, state, next_url, status, hop_u8)
+    }
 }
 
 fn execute_http(
@@ -452,14 +758,32 @@ fn execute_http(
     initial_headers: &BTreeMap<String, String>,
     initial_body: Option<&[u8]>,
 ) -> Result<HttpResponse, (TransportFailure, &'static str)> {
-    let mut current_url = Url::parse(initial_url)
-        .map_err(|_| (TransportFailure::Policy, "HTTP request URL is invalid"))?;
-    policy.validate_initial_url(&current_url)?;
+    let initial_parsed = Url::parse(initial_url).map_err(|_| {
+        (
+            TransportFailure::Policy {
+                phase: TransportPhase::Initial,
+                reason: TransportReason::MalformedUrl,
+                destination: DestinationClass::Unknown,
+                status: 0,
+                hop: 0,
+            },
+            "HTTP request URL is invalid",
+        )
+    })?;
+    let source_region = policy.validate_initial_url(&initial_parsed)?;
 
-    let mut method = initial_method.to_ascii_uppercase();
-    let mut headers = initial_headers.clone();
-    let mut body: Option<Vec<u8>> = initial_body.map(<[u8]>::to_vec);
-    let mut cross_origin_hops: usize = 0;
+    let method = initial_method.to_ascii_uppercase();
+    let body: Option<Vec<u8>> = initial_body.map(<[u8]>::to_vec);
+    let initial_bodyless_get = method == "GET" && body.is_none();
+    let mut state = RequestState {
+        url: initial_parsed,
+        source_region,
+        method,
+        headers: initial_headers.clone(),
+        body,
+        initial_bodyless_get,
+        cross_origin_hops: 0,
+    };
     let deadline = Instant::now() + policy.timeout;
 
     for hop in 0..=policy.max_redirects {
@@ -472,10 +796,10 @@ fn execute_http(
 
         let response = send_single_hop(
             policy,
-            &current_url,
-            &method,
-            &headers,
-            body.as_deref(),
+            &state.url,
+            &state.method,
+            &state.headers,
+            state.body.as_deref(),
             remaining,
         )?;
 
@@ -483,47 +807,7 @@ fn execute_http(
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(location_hdr) = response.headers().get("location")
         {
-            if hop == policy.max_redirects {
-                return Err((TransportFailure::Policy, "HTTP redirect limit exceeded"));
-            }
-            let location = location_hdr
-                .to_str()
-                .map_err(|_| (TransportFailure::Policy, "HTTP redirect location invalid"))?;
-            let next_url = current_url
-                .join(location)
-                .map_err(|_| (TransportFailure::Policy, "HTTP redirect URL invalid"))?;
-
-            if next_url.origin() == current_url.origin() {
-                if !next_url.username().is_empty() || next_url.password().is_some() {
-                    return Err((TransportFailure::Policy, "HTTP URL userinfo is not allowed"));
-                }
-                if status == 303 || (matches!(status, 301 | 302) && method == "POST") {
-                    "GET".clone_into(&mut method);
-                    body = None;
-                    headers.retain(|k, _| {
-                        !k.eq_ignore_ascii_case("content-length")
-                            && !k.eq_ignore_ascii_case("content-type")
-                    });
-                }
-            } else {
-                let bodyless_read = matches!(method.as_str(), "GET" | "HEAD") && body.is_none();
-                if !bodyless_read {
-                    return Err((
-                        TransportFailure::DisallowedOrigin(refused_origin(&next_url)),
-                        "HTTP cross-origin redirect blocked for non-GET or request with body",
-                    ));
-                }
-                if cross_origin_hops >= MAX_CROSS_ORIGIN_DOWNLOAD_HOPS {
-                    return Err((
-                        TransportFailure::Policy,
-                        "HTTP cross-origin redirect limit exceeded",
-                    ));
-                }
-                policy.validate_download_redirect_url(&next_url)?;
-                headers.clear();
-                cross_origin_hops += 1;
-            }
-            current_url = next_url;
+            resolve_redirect(policy, &mut state, location_hdr, status, hop)?;
             continue;
         }
 
@@ -554,7 +838,16 @@ fn execute_http(
         });
     }
 
-    Err((TransportFailure::Policy, "HTTP redirect limit exceeded"))
+    Err((
+        TransportFailure::Policy {
+            phase: TransportPhase::Redirect,
+            reason: TransportReason::RedirectLimit,
+            destination: classify_destination(&state.url),
+            status: 0,
+            hop: u8::try_from(policy.max_redirects).unwrap_or(u8::MAX),
+        },
+        "HTTP redirect limit exceeded",
+    ))
 }
 
 #[cfg(test)]
@@ -568,39 +861,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn production_policy_separates_initial_api_and_download_redirect_origins() {
-        let policy = TransportPolicy::production(Duration::from_secs(5), 1024);
+    fn production_policy_enforces_initial_api_and_matching_regional_content_domains() {
+        let policy = TransportPolicy::production(Duration::from_secs(5), 1024, true);
 
-        for good_api in [
-            "https://my.1password.com/api/v1/auth",
-            "https://b5.1password.ca/api/v1/items",
-            "https://sub.b5.1password.eu:443/v2",
-            "https://MY.1PASSWORD.COM/case",
-        ] {
-            let url = Url::parse(good_api).expect("parse good api url");
-            assert!(
-                policy.validate_initial_url(&url).is_ok(),
-                "should allow initial {good_api}"
-            );
-            assert!(
-                policy.validate_download_redirect_url(&url).is_ok(),
-                "should allow download redirect {good_api}"
-            );
-        }
+        let pairs = [
+            (
+                "https://my.1password.com/api/v1/files",
+                "https://d.1passwordusercontent.com/dl",
+                [
+                    "https://d.1passwordusercontent.ca/dl",
+                    "https://d.1passwordusercontent.eu/dl",
+                ],
+            ),
+            (
+                "https://b5.1password.ca/api/v1/files",
+                "https://d.1passwordusercontent.ca/dl",
+                [
+                    "https://d.1passwordusercontent.com/dl",
+                    "https://d.1passwordusercontent.eu/dl",
+                ],
+            ),
+            (
+                "https://sub.b5.1password.eu:443/api/v1/files",
+                "https://d.1passwordusercontent.eu:443/dl",
+                [
+                    "https://d.1passwordusercontent.com/dl",
+                    "https://d.1passwordusercontent.ca/dl",
+                ],
+            ),
+        ];
 
-        for content_only in [
-            "https://files.1passwordusercontent.com/download",
-            "https://c.1passwordusercontent.ca/download",
-            "https://d.1passwordusercontent.eu:443/download",
-        ] {
-            let url = Url::parse(content_only).expect("parse content url");
+        for (api_url, good_content, wrong_regions) in pairs {
+            let api = Url::parse(api_url).expect("parse api url");
+            let region = policy
+                .validate_initial_url(&api)
+                .expect("api url must be allowed");
+            assert!(region.is_some());
+
+            let content = Url::parse(good_content).expect("parse content url");
             assert!(
-                policy.validate_initial_url(&url).is_err(),
-                "must reject content host as initial request: {content_only}"
+                policy.validate_initial_url(&content).is_err(),
+                "content domain must be rejected as initial request: {good_content}"
             );
             assert!(
-                policy.validate_download_redirect_url(&url).is_ok(),
-                "should allow content host on download redirect: {content_only}"
+                policy
+                    .validate_content_download_redirect(&content, region, 302, 0)
+                    .is_ok(),
+                "matching regional content domain must be allowed: {good_content}"
+            );
+
+            for wrong in wrong_regions {
+                let wrong_url = Url::parse(wrong).expect("parse wrong region url");
+                let err = policy
+                    .validate_content_download_redirect(&wrong_url, region, 302, 0)
+                    .expect_err("regional mismatch must be rejected");
+                assert!(
+                    matches!(
+                        err.0,
+                        TransportFailure::Policy {
+                            reason: TransportReason::RegionMismatch,
+                            ..
+                        }
+                    ),
+                    "expected RegionMismatch for {wrong}, got {:?}",
+                    err.0
+                );
+            }
+
+            // API-to-API cross-origin redirect must also be refused.
+            let other_api = Url::parse("https://other.1password.com/api").expect("other api");
+            assert!(
+                policy
+                    .validate_content_download_redirect(&other_api, region, 302, 0)
+                    .is_err()
             );
         }
 
@@ -617,22 +950,18 @@ mod tests {
             "https://bucket.s3.amazonaws.com/file",
             "https://evil1password.com/api",
             "https://my.b5staging.com/api",
-            "https://my.b5dev.com/api",
-            "https://my.b5test.ca/api",
-            "https://my.b5local.com/api",
             "https://127.0.0.1/api",
             "https://my.1password.com./api",
             "https://-bad.1password.com/api",
             "https://bad..1password.com/api",
         ] {
             let url = Url::parse(bad).expect("parse bad url");
+            assert!(policy.validate_initial_url(&url).is_err(), "initial {bad}");
             assert!(
-                policy.validate_initial_url(&url).is_err(),
-                "should reject initial {bad}"
-            );
-            assert!(
-                policy.validate_download_redirect_url(&url).is_err(),
-                "should reject download {bad}"
+                policy
+                    .validate_content_download_redirect(&url, Some(ApiRegion::Com), 302, 0)
+                    .is_err(),
+                "download {bad}"
             );
         }
     }
@@ -669,15 +998,19 @@ mod tests {
     }
 
     #[test]
-    fn bodyless_get_redirect_to_download_origin_clears_all_headers_and_caps_at_one_hop() {
+    fn file_download_relative_then_content_hop_strips_all_headers() {
         let (download_port, download_hits, download_thread) = spawn_scripted_server(
             vec!["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ndoc\0file\n".to_owned()],
             Duration::ZERO,
         );
         let (api_port, api_hits, api_thread) = spawn_scripted_server(
-            vec![format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{download_port}/dl?sig=presigned\r\nContent-Length: 0\r\n\r\n"
-            )],
+            vec![
+                "HTTP/1.1 302 Found\r\nLocation: /api/v1/files/1/download\r\nContent-Length: 0\r\n\r\n"
+                    .to_owned(),
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{download_port}/dl?sig=presigned\r\nContent-Length: 0\r\n\r\n"
+                ),
+            ],
             Duration::ZERO,
         );
 
@@ -686,6 +1019,7 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_response_bytes: 1024,
             max_redirects: 5,
+            allow_file_download_redirect: true,
             allow_loopback_ports: vec![api_port],
             allow_download_loopback_ports: vec![download_port],
         };
@@ -711,41 +1045,177 @@ mod tests {
             &headers,
             None,
         )
-        .expect("bodyless GET redirect to allowed download origin must succeed");
+        .expect("ItemsFilesRead bodyless GET redirect to content origin must succeed");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"doc\0file\n");
 
         let _ = api_thread.join().expect("api joined");
         let download_reqs = download_thread.join().expect("download joined");
-        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 2);
         assert_eq!(download_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(download_reqs.len(), 1);
         let raw_req = download_reqs[0].to_ascii_lowercase();
+        assert!(raw_req.starts_with("get /dl?sig=presigned "));
         for forbidden in [
             "authorization",
             "cookie",
             "x-agilebits",
             "op-throttling-token",
             "x-custom-secret",
-            "secret_auth",
-            "secret_cookie",
-            "secret_session",
-            "secret_mac",
-            "secret_throttle",
-            "secret_custom",
+            "secret_",
         ] {
             assert!(
                 !raw_req.contains(forbidden),
                 "download hop leaked {forbidden}: {raw_req}"
             );
         }
+    }
 
-        // Done checking header clearing on a single hop.
+    #[test]
+    fn non_file_read_operation_cannot_leave_origin_even_for_bodyless_get() {
+        let (download_port, download_hits, _download_thread) = spawn_scripted_server(
+            vec!["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()],
+            Duration::ZERO,
+        );
+        let (api_port, api_hits, api_thread) = spawn_scripted_server(
+            vec![format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{download_port}/dl\r\nContent-Length: 0\r\n\r\n"
+            )],
+            Duration::ZERO,
+        );
+        let policy = TransportPolicy {
+            https_only: true,
+            timeout: Duration::from_secs(5),
+            max_response_bytes: 1024,
+            max_redirects: 5,
+            allow_file_download_redirect: false,
+            allow_loopback_ports: vec![api_port],
+            allow_download_loopback_ports: vec![download_port],
+        };
+        let (failure, _) = execute_http(
+            &policy,
+            &format!("http://127.0.0.1:{api_port}/start"),
+            "GET",
+            &BTreeMap::new(),
+            None,
+        )
+        .err()
+        .expect("non-ItemsFilesRead call must not cross origins");
+        assert!(matches!(
+            failure,
+            TransportFailure::Policy {
+                reason: TransportReason::CrossOriginNotAllowed,
+                ..
+            }
+        ));
+        let _ = api_thread.join().expect("api joined");
+        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(download_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn original_write_cannot_cross_origin_after_same_origin_301_302_303() {
+        for (original, first_code) in [("POST", 301), ("POST", 302), ("POST", 303), ("PUT", 303)] {
+            let (content_port, content_hits, _content_thread) = spawn_scripted_server(
+                vec!["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()],
+                Duration::ZERO,
+            );
+            let (api_port, api_hits, api_thread) = spawn_scripted_server(
+                vec![
+                    format!(
+                        "HTTP/1.1 {first_code} Redirect\r\nLocation: /second\r\nContent-Length: 0\r\n\r\n"
+                    ),
+                    format!(
+                        "HTTP/1.1 307 Redirect\r\nLocation: http://127.0.0.1:{content_port}/dl\r\nContent-Length: 0\r\n\r\n"
+                    ),
+                ],
+                Duration::ZERO,
+            );
+            let policy = TransportPolicy {
+                https_only: true,
+                timeout: Duration::from_secs(5),
+                max_response_bytes: 1024,
+                max_redirects: 5,
+                allow_file_download_redirect: true,
+                allow_loopback_ports: vec![api_port],
+                allow_download_loopback_ports: vec![content_port],
+            };
+            let (failure, _) = execute_http(
+                &policy,
+                &format!("http://127.0.0.1:{api_port}/start"),
+                original,
+                &BTreeMap::from([("X-Review".to_owned(), "marker".to_owned())]),
+                Some(b"write-body"),
+            )
+            .err()
+            .expect("original write must never cross origin after same-origin rewrite");
+            assert!(
+                matches!(
+                    failure,
+                    TransportFailure::Policy {
+                        reason: TransportReason::DisallowedMethodOrBody,
+                        ..
+                    }
+                ),
+                "unexpected failure for {original}/{first_code}: {failure:?}"
+            );
+            let _ = api_thread.join().expect("api joined");
+            assert_eq!(api_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(content_hits.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn head_get_with_body_and_api_to_api_cannot_cross_origin() {
+        for (method, body, target_is_api) in [
+            ("HEAD", None, false),
+            ("GET", Some(&b""[..]), false),
+            ("GET", Some(&b"x"[..]), false),
+            ("GET", None, true),
+        ] {
+            let (other_port, other_hits, _other_thread) = spawn_scripted_server(
+                vec!["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned()],
+                Duration::ZERO,
+            );
+            let (api_port, api_hits, api_thread) = spawn_scripted_server(
+                vec![format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/dl\r\nContent-Length: 0\r\n\r\n"
+                )],
+                Duration::ZERO,
+            );
+            let mut policy = TransportPolicy {
+                https_only: true,
+                timeout: Duration::from_secs(5),
+                max_response_bytes: 1024,
+                max_redirects: 5,
+                allow_file_download_redirect: true,
+                allow_loopback_ports: vec![api_port],
+                allow_download_loopback_ports: Vec::new(),
+            };
+            if target_is_api {
+                policy.allow_loopback_ports.push(other_port);
+            } else {
+                policy.allow_download_loopback_ports.push(other_port);
+            }
+            let outcome = execute_http(
+                &policy,
+                &format!("http://127.0.0.1:{api_port}/start"),
+                method,
+                &BTreeMap::new(),
+                body,
+            );
+            assert!(
+                outcome.is_err(),
+                "must refuse method={method} has_body={} target_is_api={target_is_api}",
+                body.is_some()
+            );
+            let _ = api_thread.join().expect("api joined");
+            assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]
     fn cross_origin_download_redirect_is_capped_at_one_hop() {
-        // A second cross-origin hop must be refused even if the third origin is allowed.
         let (third_port, third_hits, _third_thread) = spawn_scripted_server(
             vec!["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()],
             Duration::ZERO,
@@ -767,10 +1237,11 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_response_bytes: 1024,
             max_redirects: 5,
+            allow_file_download_redirect: true,
             allow_loopback_ports: vec![first_port],
             allow_download_loopback_ports: vec![second_port, third_port],
         };
-        let (kind, msg) = execute_http(
+        let (failure, _) = execute_http(
             &chain_policy,
             &format!("http://127.0.0.1:{first_port}/start"),
             "GET",
@@ -779,8 +1250,13 @@ mod tests {
         )
         .err()
         .expect("second cross-origin hop must be refused");
-        assert_eq!(kind, TransportFailure::Policy);
-        assert!(msg.contains("cross-origin redirect limit"), "{msg}");
+        assert!(matches!(
+            failure,
+            TransportFailure::Policy {
+                reason: TransportReason::RedirectLimit,
+                ..
+            }
+        ));
         let _ = first_thread.join().expect("first joined");
         let _ = second_thread.join().expect("second joined");
         assert_eq!(first_hits.load(Ordering::SeqCst), 1);
@@ -789,110 +1265,32 @@ mod tests {
     }
 
     #[test]
-    fn blocks_redirect_to_disallowed_host_without_following() {
-        let (target_port, target_hits, _target_thread) = spawn_scripted_server(
-            vec!["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil".to_owned()],
-            Duration::ZERO,
-        );
-        let (origin_port, origin_hits, origin_thread) = spawn_scripted_server(
-            vec![format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/steal?sig=SECRET_SIG\r\nContent-Length: 0\r\n\r\n"
-            )],
-            Duration::ZERO,
-        );
-
-        let policy = TransportPolicy {
-            https_only: true,
-            timeout: Duration::from_secs(5),
-            max_response_bytes: 1024,
-            max_redirects: 5,
-            allow_loopback_ports: vec![origin_port],
-            allow_download_loopback_ports: Vec::new(),
-        };
-        let (kind, msg) = execute_http(
-            &policy,
-            &format!("http://127.0.0.1:{origin_port}/start"),
-            "GET",
-            &BTreeMap::new(),
-            None,
-        )
-        .err()
-        .expect("redirect to disallowed port must be blocked");
-        assert_eq!(
-            kind,
-            TransportFailure::DisallowedOrigin(RefusedOrigin {
-                scheme: "http".to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: Some(target_port),
-            })
-        );
-        assert!(!format!("{kind:?}").contains("SECRET_SIG"));
-        assert!(msg.contains("HTTPS"), "{msg}");
-
-        let _ = origin_thread.join().expect("origin server exited");
-        assert_eq!(origin_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn blocks_cross_origin_redirect_for_post_or_request_with_body() {
-        for status in [
-            "301 Moved Permanently",
-            "302 Found",
-            "303 See Other",
-            "307 Temporary Redirect",
-            "308 Permanent Redirect",
+    fn refused_origin_diagnostics_never_echo_untrusted_host_scheme_or_url() {
+        let policy = TransportPolicy::production(Duration::from_secs(2), 1024, true);
+        for input in [
+            "https://markerabc.example.invalid/file",
+            "markerabc://example.invalid/file",
+            "https://user:markerabc@example.invalid:8443/markerabc?sig=markerabc#markerabc",
         ] {
-            let (second_port, second_hits, _second_thread) = spawn_scripted_server(
-                vec!["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned()],
-                Duration::ZERO,
-            );
-            let (first_port, first_hits, first_thread) = spawn_scripted_server(
-                vec![format!(
-                    "HTTP/1.1 {status}\r\nLocation: http://127.0.0.1:{second_port}/write\r\nContent-Length: 0\r\n\r\n"
-                )],
-                Duration::ZERO,
-            );
-
-            let policy = TransportPolicy {
-                https_only: true,
-                timeout: Duration::from_secs(5),
-                max_response_bytes: 1024,
-                max_redirects: 5,
-                allow_loopback_ports: vec![first_port],
-                allow_download_loopback_ports: vec![second_port],
-            };
-            let mut headers = BTreeMap::new();
-            headers.insert(
-                "X-AgileBits-Session-ID".to_owned(),
-                "sess-marker".to_owned(),
-            );
-            let (kind, _msg) = execute_http(
-                &policy,
-                &format!("http://127.0.0.1:{first_port}/write"),
-                "POST",
-                &headers,
-                Some(b"write-body"),
-            )
-            .err()
-            .expect("POST cross-origin redirect must be blocked even to allowed download origin");
+            let (failure, _) = policy
+                .validate_initial_url(&Url::parse(input).expect("parse url"))
+                .expect_err("must refuse");
+            let err = crate::errors::classify_error("markerabc", 0, Some(failure));
+            let combined = format!("{err} {err:?} {err:#?}");
             assert!(
-                matches!(kind, TransportFailure::DisallowedOrigin(_)),
-                "expected DisallowedOrigin for {status}, got {kind:?}"
+                !combined.contains("markerabc"),
+                "diagnostics leaked marker for {input}: {combined}"
             );
-
-            let _ = first_thread.join().expect("first server joined");
-            assert_eq!(first_hits.load(Ordering::SeqCst), 1);
-            assert_eq!(second_hits.load(Ordering::SeqCst), 0);
         }
     }
 
     #[test]
-    fn refused_origin_strips_userinfo_path_query_and_fragment() {
-        let (origin_port, _, origin_thread) = spawn_scripted_server(
+    fn same_origin_303_preserves_head_method() {
+        let (port, hits, thread) = spawn_scripted_server(
             vec![
-                "HTTP/1.1 302 Found\r\nLocation: https://evil.example:8443/CANARY_PATH?X-Amz-Signature=CANARY_QUERY#CANARY_FRAG\r\nContent-Length: 0\r\n\r\n"
+                "HTTP/1.1 303 See Other\r\nLocation: /after\r\nContent-Length: 0\r\n\r\n"
                     .to_owned(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_owned(),
             ],
             Duration::ZERO,
         );
@@ -901,78 +1299,22 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_response_bytes: 1024,
             max_redirects: 5,
-            allow_loopback_ports: vec![origin_port],
+            allow_file_download_redirect: false,
+            allow_loopback_ports: vec![port],
             allow_download_loopback_ports: Vec::new(),
         };
-        let (kind, _) = execute_http(
+        let resp = execute_http(
             &policy,
-            &format!("http://127.0.0.1:{origin_port}/start"),
-            "GET",
+            &format!("http://127.0.0.1:{port}/start"),
+            "HEAD",
             &BTreeMap::new(),
             None,
         )
-        .err()
-        .expect("external redirect must fail");
-        let _ = origin_thread.join().expect("origin joined");
-        assert!(
-            matches!(kind, TransportFailure::DisallowedOrigin(_)),
-            "expected DisallowedOrigin, got {kind:?}"
-        );
-        if let TransportFailure::DisallowedOrigin(origin) = kind {
-            assert_eq!(origin.scheme, "https");
-            assert_eq!(origin.host, "evil.example");
-            assert_eq!(origin.port, Some(8443));
-            let rendered = format!("{origin} {origin:?}");
-            assert!(rendered.contains("https://evil.example:8443"));
-            assert!(
-                !rendered.contains("CANARY"),
-                "leaked URL details: {rendered}"
-            );
-        }
-    }
-
-    #[test]
-    fn blocks_redirect_to_external_https_host_and_downgrades() {
-        for (location, expected_host) in [
-            ("https://evil.example/steal?token=SECRET", "evil.example"),
-            ("http://my.1password.com/downgrade", "my.1password.com"),
-            ("https://my.b5staging.com/staging", "my.b5staging.com"),
-            (
-                "https://bucket.s3.amazonaws.com/file",
-                "bucket.s3.amazonaws.com",
-            ),
-        ] {
-            let (origin_port, _, origin_thread) = spawn_scripted_server(
-                vec![format!(
-                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
-                )],
-                Duration::ZERO,
-            );
-            let policy = TransportPolicy {
-                https_only: true,
-                timeout: Duration::from_secs(5),
-                max_response_bytes: 1024,
-                max_redirects: 5,
-                allow_loopback_ports: vec![origin_port],
-                allow_download_loopback_ports: Vec::new(),
-            };
-            let err = execute_http(
-                &policy,
-                &format!("http://127.0.0.1:{origin_port}/start"),
-                "GET",
-                &BTreeMap::new(),
-                None,
-            )
-            .err();
-            assert!(
-                matches!(
-                    err,
-                    Some((TransportFailure::DisallowedOrigin(ref o), _)) if o.host == expected_host
-                ),
-                "redirect to {location} must report DisallowedOrigin({expected_host}), got {err:?}"
-            );
-            let _ = origin_thread.join().expect("origin joined");
-        }
+        .expect("same-origin 303 on HEAD must succeed");
+        assert_eq!(resp.status, 200);
+        let reqs = thread.join().expect("server joined");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(reqs[1].starts_with("HEAD /after "), "{}", reqs[1]);
     }
 
     #[test]
@@ -990,10 +1332,11 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_response_bytes: 1024,
             max_redirects: 2,
+            allow_file_download_redirect: false,
             allow_loopback_ports: vec![loop_port],
             allow_download_loopback_ports: Vec::new(),
         };
-        let (kind, msg) = execute_http(
+        let (failure, _) = execute_http(
             &loop_policy,
             &format!("http://127.0.0.1:{loop_port}/start"),
             "GET",
@@ -1002,8 +1345,13 @@ mod tests {
         )
         .err()
         .expect("redirect loop must stop");
-        assert_eq!(kind, TransportFailure::Policy);
-        assert!(msg.contains("redirect limit"), "{msg}");
+        assert!(matches!(
+            failure,
+            TransportFailure::Policy {
+                reason: TransportReason::RedirectLimit,
+                ..
+            }
+        ));
         let _ = loop_thread.join().expect("loop joined");
         assert_eq!(loop_hits.load(Ordering::SeqCst), 3);
 
@@ -1019,10 +1367,11 @@ mod tests {
             timeout: Duration::from_secs(5),
             max_response_bytes: 16,
             max_redirects: 2,
+            allow_file_download_redirect: false,
             allow_loopback_ports: vec![big_port],
             allow_download_loopback_ports: Vec::new(),
         };
-        let (kind, msg) = execute_http(
+        let (failure, _) = execute_http(
             &cap_policy,
             &format!("http://127.0.0.1:{big_port}/big"),
             "GET",
@@ -1031,8 +1380,7 @@ mod tests {
         )
         .err()
         .expect("oversized response must fail");
-        assert_eq!(kind, TransportFailure::ResponseLimit);
-        assert!(msg.contains("maximum byte limit"), "{msg}");
+        assert_eq!(failure, TransportFailure::ResponseLimit);
         let _ = big_thread.join().expect("big joined");
 
         let (slow_port, _, slow_thread) = spawn_scripted_server(
@@ -1044,10 +1392,11 @@ mod tests {
             timeout: Duration::from_millis(120),
             max_response_bytes: 1024,
             max_redirects: 2,
+            allow_file_download_redirect: false,
             allow_loopback_ports: vec![slow_port],
             allow_download_loopback_ports: Vec::new(),
         };
-        let (kind, msg) = execute_http(
+        let (failure, _) = execute_http(
             &timeout_policy,
             &format!("http://127.0.0.1:{slow_port}/slow"),
             "GET",
@@ -1056,8 +1405,7 @@ mod tests {
         )
         .err()
         .expect("slow response must time out");
-        assert_eq!(kind, TransportFailure::Timeout);
-        assert!(msg.contains("timed out"), "{msg}");
+        assert_eq!(failure, TransportFailure::Timeout);
         let _ = slow_thread.join().expect("slow joined");
     }
 }

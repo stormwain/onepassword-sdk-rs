@@ -30,14 +30,11 @@ impl<'a> ItemsFilesClient<'a> {
 
     /// Downloads the raw binary bytes of a file or document item.
     pub fn read(&self, vault_id: &str, item_id: &str, attr: &FileAttributes) -> Result<Vec<u8>> {
-        let raw = self.inner.invoke(
-            "ItemsFilesRead",
-            params([
-                ("vault_id", Value::String(vault_id.to_owned())),
-                ("item_id", Value::String(item_id.to_owned())),
-                ("attr", serde_json::to_value(attr)?),
-            ]),
-        )?;
+        let raw = self.inner.invoke_file_read(params([
+            ("vault_id", Value::String(vault_id.to_owned())),
+            ("item_id", Value::String(item_id.to_owned())),
+            ("attr", serde_json::to_value(attr)?),
+        ]))?;
         decode_json_bytes(&raw)
     }
 
