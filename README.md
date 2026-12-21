@@ -65,7 +65,7 @@ client with a malformed token refused: true
 ## 설치
 
 크레이트 이름은 `onepassword-sdk`입니다.
-crates.io에는 게시하지 않으며 저장소가 비공개라서 GitHub 읽기 권한이 필요합니다.
+crates.io에는 게시하지 않지만 저장소가 공개라서 GitHub 로그인이나 읽기 권한 없이 git 의존성으로 받을 수 있습니다.
 사용하는 프로젝트의 `Cargo.toml`에 커밋을 지정해 git 의존성으로 추가합니다.
 
 ```toml
