@@ -75,11 +75,19 @@ onepassword-sdk = { git = "https://github.com/stormwain/onepassword-sdk-rs.git",
 
 처음 빌드할 때 `build.rs`가 1Password 공식 SDK의 `core.wasm`을 내려받아 `UPSTREAM.toml`의 체크섬으로 확인하므로 네트워크가 필요합니다.
 오프라인에서는 받아 둔 파일의 경로를 `ONEPASSWORD_CORE_WASM_PATH`에 지정합니다.
+방화벽 뒤에서는 `*.1password.{com,ca,eu}`의 443 포트를 열어야 하며, 파일 내려받기는 `*.1passwordusercontent.{com,ca,eu}`의 443 포트도 씁니다([허용하는 연결](docs/port.md#허용하는-연결)).
 
 ## 시작하기
 
-서비스 계정을 만들고 보관함 권한을 준 뒤, 토큰을 환경 변수 `OP_SERVICE_ACCOUNT_TOKEN`에 넣습니다.
-토큰은 코드나 명령 줄에 적지 않습니다.
+[서비스 계정을 만들고](https://my.1password.com/developer-tools/infrastructure-secrets/serviceaccount/?source=github-sdk) 코드가 쓸 항목이 있는 보관함에 필요한 권한만 줍니다.
+[서비스 계정 인증](https://developer.1password.com/docs/sdks/concepts/#1password-service-account)은 자동화에 맞고 권한을 최소로 제한합니다.
+토큰은 환경 변수 `OP_SERVICE_ACCOUNT_TOKEN`에 넣으며, 코드나 명령 줄에는 적지 않습니다.
+
+```bash
+export OP_SERVICE_ACCOUNT_TOKEN=<서비스-계정-토큰>
+```
+
+Windows PowerShell에서는 `$Env:OP_SERVICE_ACCOUNT_TOKEN = "<서비스-계정-토큰>"`으로 지정합니다.
 
 ```rust
 use onepassword_sdk::Client;
